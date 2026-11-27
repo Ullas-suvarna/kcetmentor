@@ -49,6 +49,7 @@ const state = {
   connectedListener: null,
   globalChatListener: null,
   pendingRejectBookingId: null,
+  pendingDeleteMessageId: null,
   pendingPinMentor: null,
   requestFilter: 'all',
   lastMessageCount: 0
@@ -1326,12 +1327,69 @@ function renderChatMessages(messages) {
     const isMentor = msg.sentBySenior === true || (myUid && msg.senderId === myUid) || (myEmail && msg.senderId?.toLowerCase() === myEmail);
     const time = msg.timestamp ? formatTime(msg.timestamp) : '';
     if (isMentor) {
-      return `<div class="flex flex-col items-end animate-fade-in"><div class="flex items-center space-x-1.5 mb-1"><span class="text-[10px] font-bold uppercase tracking-wider text-blue-600">You (Senior Mentor)</span><span class="text-[10px] text-slate-400">${time}</span></div><div class="chat-bubble-mentor px-4 py-2.5 max-w-lg text-sm font-normal break-words leading-relaxed">${escapeHtml(msg.message || '')}</div></div>`;
+      return `
+        <div class="flex flex-col items-end animate-fade-in group">
+          <div class="flex items-center space-x-1.5 mb-1">
+            <span class="text-[10px] font-bold uppercase tracking-wider text-blue-600">You (Senior Mentor)</span>
+            <span class="text-[10px] text-slate-400">${time}</span>
+          </div>
+          <div class="flex items-center space-x-2 max-w-full">
+            <button type="button" data-delete-msg-id="${escapeHtml(msg.messageId || '')}" title="Delete message"
+              class="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 rounded-full text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition flex-shrink-0">
+              <i data-lucide="trash-2" class="w-3.5 h-3.5 pointer-events-none"></i>
+            </button>
+            <div data-delete-msg-id="${escapeHtml(msg.messageId || '')}" title="Click to delete message"
+              class="chat-bubble-mentor px-4 py-2.5 max-w-lg text-sm font-normal break-words leading-relaxed cursor-pointer hover:brightness-95 transition">${escapeHtml(msg.message || '')}</div>
+          </div>
+        </div>`;
     } else {
       return `<div class="flex items-start space-x-3 animate-fade-in"><div class="w-8 h-8 rounded-full bg-slate-200 text-slate-700 font-bold flex items-center justify-center text-xs flex-shrink-0 mt-1">${(msg.senderName || 'ST').substring(0, 2).toUpperCase()}</div><div class="flex flex-col items-start"><div class="flex items-center space-x-1.5 mb-1"><span class="text-[11px] font-bold text-slate-800">${escapeHtml(msg.senderName || 'Student')}</span><span class="text-[10px] text-slate-400">${time}</span></div><div class="chat-bubble-student px-4 py-2.5 max-w-lg text-sm font-normal break-words leading-relaxed">${escapeHtml(msg.message || '')}</div></div></div>`;
     }
   }).join('');
+  try { if (window.lucide) lucide.createIcons(); } catch (e) {}
   container.scrollTop = container.scrollHeight;
+}
+
+function openDeleteMsgModal(msgId, previewText) {
+  if (!msgId || !state.activeChatBooking) return;
+  state.pendingDeleteMessageId = msgId;
+  const preview = document.getElementById('delete-msg-preview');
+  if (preview) preview.textContent = previewText || '(Message)';
+  document.getElementById('delete-msg-modal')?.classList.remove('hidden');
+  try { if (window.lucide) lucide.createIcons(); } catch (e) {}
+}
+
+function closeDeleteMsgModal() {
+  state.pendingDeleteMessageId = null;
+  document.getElementById('delete-msg-modal')?.classList.add('hidden');
+}
+
+async function confirmDeleteMessage() {
+  const msgId = state.pendingDeleteMessageId;
+  const booking = state.activeChatBooking;
+  if (!msgId || !booking) return;
+
+  const btn = document.getElementById('confirm-delete-msg-btn');
+  const origHtml = btn ? btn.innerHTML : 'Delete';
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = `<span class="spinner-sm inline-block w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin mr-1"></span><span>Deleting...</span>`;
+  }
+
+  try {
+    const chatRoomId = booking.bookingId.trim() || booking.bookingId;
+    await remove(ref(rtdb, `oneToOneChats/${chatRoomId}/messages/${msgId}`));
+    showToast('Message deleted.', 'info');
+    closeDeleteMsgModal();
+  } catch (err) {
+    showToast('Failed to delete: ' + err.message, 'error');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = origHtml;
+      try { if (window.lucide) lucide.createIcons(); } catch (e) {}
+    }
+  }
 }
 
 async function sendChatMessage(text) {
@@ -1573,6 +1631,21 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('close-reject-modal')?.addEventListener('click', closeRejectModal);
   document.getElementById('cancel-reject-btn')?.addEventListener('click', closeRejectModal);
   document.getElementById('confirm-reject-btn')?.addEventListener('click', confirmReject);
+
+  // Delete message modal & click-to-delete on mentor messages
+  document.getElementById('cancel-delete-msg-btn')?.addEventListener('click', closeDeleteMsgModal);
+  document.getElementById('confirm-delete-msg-btn')?.addEventListener('click', confirmDeleteMessage);
+  document.getElementById('chat-messages-feed')?.addEventListener('click', (e) => {
+    // Don't trigger delete if user is highlighting/selecting text to copy
+    if (window.getSelection && window.getSelection().toString().trim().length > 0) return;
+    const target = e.target.closest('[data-delete-msg-id]');
+    if (!target) return;
+    const msgId = target.getAttribute('data-delete-msg-id');
+    if (!msgId) return;
+    const row = target.closest('.group');
+    const bubble = row?.querySelector('.chat-bubble-mentor');
+    openDeleteMsgModal(msgId, bubble?.textContent || '');
+  });
 
   // Sign Out confirmation modal
   document.getElementById('cancel-signout-btn')?.addEventListener('click', closeSignOutModal);
