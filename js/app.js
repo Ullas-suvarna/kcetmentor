@@ -443,6 +443,13 @@ function startBookingsListener() {
 
       // If dashboard is active, update it
       if (state.currentMentor) {
+        if (state.activeChatBooking) {
+          const updated = all.find(b => b.bookingId === state.activeChatBooking.bookingId);
+          if (updated) {
+            state.activeChatBooking = updated;
+            updateChatLockState();
+          }
+        }
         renderStats();
         renderOverviewPending();
         renderOverviewAssigned();
@@ -1182,15 +1189,81 @@ function renderAssignedStudents() {
 // ==========================================
 // 1-TO-1 LIVE CHAT (RTDB)
 // ==========================================
+function isChatReadOnly(booking) {
+  if (!booking) return true;
+  if (booking.status === "Completed" || booking.status === "Expired") return true;
+  if (booking.endChatStatus === "Accepted") return true;
+  if (isBookingExpired(booking)) return true;
+  return false;
+}
+
+function updateChatLockState() {
+  const b = state.activeChatBooking;
+  if (!b) return;
+  const readOnly = isChatReadOnly(b);
+
+  const statusBadge = document.getElementById('chat-header-status-badge');
+  if (statusBadge) {
+    if (readOnly) {
+      statusBadge.textContent = b.status === "Expired" ? "Ended" : "Completed";
+      statusBadge.className = "px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-200 text-slate-700";
+    } else {
+      statusBadge.textContent = "Confirmed";
+      statusBadge.className = "px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-700";
+    }
+  }
+
+  const raiseBtn = document.getElementById('raise-end-chat-btn');
+  if (raiseBtn) {
+    if (readOnly) {
+      raiseBtn.classList.add('hidden');
+    } else {
+      raiseBtn.classList.remove('hidden');
+      if (b.endChatStatus === "Pending") {
+        raiseBtn.disabled = true;
+        raiseBtn.innerHTML = `<i data-lucide="clock" class="w-3.5 h-3.5"></i><span>End Chat Pending...</span>`;
+        raiseBtn.className = "px-3 py-1.5 bg-amber-100 text-amber-800 border border-amber-300 rounded-xl text-xs font-bold flex items-center space-x-1.5 opacity-80 cursor-not-allowed";
+      } else {
+        raiseBtn.disabled = false;
+        raiseBtn.innerHTML = `<i data-lucide="flag" class="w-3.5 h-3.5"></i><span>Raise End Chat</span>`;
+        raiseBtn.className = "px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 rounded-xl text-xs font-bold transition flex items-center space-x-1.5 shadow-sm";
+      }
+      try { if (window.lucide) lucide.createIcons(); } catch (e) {}
+    }
+  }
+
+  const banner = document.getElementById('chat-readonly-banner');
+  const bannerText = document.getElementById('chat-readonly-text');
+  const quickTips = document.getElementById('chat-quick-tips');
+  const inputBar = document.getElementById('chat-input-bar');
+
+  if (readOnly) {
+    banner?.classList.remove('hidden');
+    if (bannerText) {
+      bannerText.textContent = b.status === "Expired"
+        ? "Conversation Ended by Admin — Chat is read-only. Conversation history is preserved above."
+        : "Conversation Completed — Student accepted End Chat. Chat is read-only unless Admin clicks Continue.";
+    }
+    quickTips?.classList.add('hidden');
+    inputBar?.classList.add('hidden');
+  } else {
+    banner?.classList.add('hidden');
+    quickTips?.classList.remove('hidden');
+    inputBar?.classList.remove('hidden');
+  }
+}
+
 function renderChatStudentsList() {
   const container = document.getElementById('chat-students-list');
   if (!container) return;
-  const { confirmed } = getMentorBookings();
+  const { confirmed, expired } = getMentorBookings();
+  // Include both active confirmed and completed/ended chats so mentor can view history
+  const allChatBookings = [...confirmed, ...expired];
   const search = document.getElementById('search-chat-input')?.value?.toLowerCase().trim() || '';
   const badge = document.getElementById('chat-count-badge');
   if (badge) badge.textContent = confirmed.length;
 
-  const filtered = confirmed.filter(b => !search || b.userName?.toLowerCase().includes(search) || b.userEmail?.toLowerCase().includes(search));
+  const filtered = allChatBookings.filter(b => !search || b.userName?.toLowerCase().includes(search) || b.userEmail?.toLowerCase().includes(search));
 
   if (filtered.length === 0) {
     container.innerHTML = `<div class="p-6 text-center text-xs text-slate-400">No active student chats.</div>`;
@@ -1200,15 +1273,21 @@ function renderChatStudentsList() {
   container.innerHTML = filtered.map(b => {
     const sel = state.activeChatBooking?.bookingId === b.bookingId;
     const isOnline = !!(b.userId && state.globalPresenceMap[b.userId]?.online === true);
+    const readOnly = isChatReadOnly(b);
     return `
       <button onclick="window.openChat('${b.bookingId}')" class="w-full text-left p-3 rounded-xl transition flex items-center space-x-3 ${sel ? 'bg-blue-600 text-white shadow-sm' : 'bg-white hover:bg-slate-100/80 text-slate-900 border border-slate-100'}">
         <div class="relative flex-shrink-0">
-          <div class="w-10 h-10 rounded-full font-bold flex items-center justify-center text-xs ${sel ? 'bg-white text-blue-600' : 'bg-rose-50 text-rose-600 border border-rose-100'}">${(b.userName || 'ST').substring(0, 2).toUpperCase()}</div>
-          ${isOnline ? `<span title="Student Online" class="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full bg-emerald-500 border-2 ${sel ? 'border-blue-600' : 'border-white'}"></span>` : ''}
+          <div class="w-10 h-10 rounded-full font-bold flex items-center justify-center text-xs ${sel ? 'bg-white text-blue-600' : readOnly ? 'bg-slate-100 text-slate-500 border border-slate-200' : 'bg-rose-50 text-rose-600 border border-rose-100'}">${(b.userName || 'ST').substring(0, 2).toUpperCase()}</div>
+          ${isOnline && !readOnly ? `<span title="Student Online" class="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full bg-emerald-500 border-2 ${sel ? 'border-blue-600' : 'border-white'}"></span>` : ''}
         </div>
         <div class="min-w-0 flex-1">
-          <div class="flex items-center justify-between"><h5 class="font-bold text-xs truncate">${escapeHtml(b.userName || 'Student')}</h5><span class="text-[10px] ${sel ? 'text-blue-100' : 'text-slate-400'} font-medium">${escapeHtml(b.selectedTime ? b.selectedTime.split('-')[0].trim() : '')}</span></div>
-          <p class="text-[11px] truncate mt-0.5 ${sel ? 'text-blue-100' : 'text-slate-500'}">${isOnline ? '🟢 Online • ' : ''}${escapeHtml(b.selectedDate || 'Confirmed')}</p>
+          <div class="flex items-center justify-between gap-1">
+            <h5 class="font-bold text-xs truncate">${escapeHtml(b.userName || 'Student')}</h5>
+            ${readOnly
+              ? `<span class="text-[9px] font-bold px-1.5 py-0.5 rounded ${sel ? 'bg-blue-500 text-white' : 'bg-slate-100 text-slate-600'}">Ended</span>`
+              : `<span class="text-[10px] ${sel ? 'text-blue-100' : 'text-slate-400'} font-medium">${escapeHtml(b.selectedTime ? b.selectedTime.split('-')[0].trim() : '')}</span>`}
+          </div>
+          <p class="text-[11px] truncate mt-0.5 ${sel ? 'text-blue-100' : 'text-slate-500'}">${isOnline && !readOnly ? '🟢 Online • ' : ''}${escapeHtml(b.selectedDate || 'Confirmed')}</p>
         </div>
       </button>`;
   }).join('');
@@ -1242,7 +1321,10 @@ window.openChat = function(bookingId) {
 
   const booking = state.bookings.find(b => b.bookingId === bookingId);
   if (!booking) { showToast('Booking not found.', 'warning'); return; }
-  if (booking.status !== "Confirmed" && booking.status !== "Accepted") { showToast('Chat locked until Confirmed.', 'warning'); return; }
+  const allowedStatuses = ["Confirmed", "Accepted", "Completed", "Expired"];
+  if (!allowedStatuses.includes(booking.status) && booking.endChatStatus !== "Accepted") {
+    showToast('Chat locked until Confirmed.', 'warning'); return;
+  }
 
   if (state.activeChatListener) { off(state.activeChatListener); state.activeChatListener = null; }
   cleanupChatPresence();
@@ -1261,6 +1343,7 @@ window.openChat = function(bookingId) {
   const av = document.getElementById('chat-header-avatar');
   if (av) av.textContent = (booking.userName || 'ST').substring(0, 2).toUpperCase();
   updateChatOnlineBadge();
+  updateChatLockState();
 
   // Register mentor's in-room presence & listen for student's in-room presence
   const myUid = auth.currentUser?.uid || 'anon';
@@ -1323,7 +1406,30 @@ function renderChatMessages(messages) {
   }
   const myUid = auth.currentUser?.uid;
   const myEmail = state.currentMentor?.email?.toLowerCase();
+  const bookingEndStatus = state.activeChatBooking?.endChatStatus || '';
   container.innerHTML = messages.map(msg => {
+    // Special IMPORTANT card for End Chat Requests
+    if (msg.messageType === 'END_CHAT_REQUEST' || msg.isImportant === true) {
+      const reqStatus = msg.endChatStatus || bookingEndStatus || 'Pending';
+      let badgeHtml = `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">⏳ Waiting for Student (Accept / Reject)</span>`;
+      if (reqStatus === 'Accepted' || state.activeChatBooking?.status === 'Completed' || state.activeChatBooking?.status === 'Expired') {
+        badgeHtml = `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">✅ Student Accepted • Conversation Completed</span>`;
+      } else if (reqStatus === 'Rejected') {
+        badgeHtml = `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-700">❌ Student Rejected • Conversation Continues</span>`;
+      }
+      return `
+        <div class="my-2 mx-auto max-w-md bg-amber-50 border-2 border-amber-300 rounded-2xl p-4 shadow-sm animate-fade-in">
+          <div class="flex items-center justify-between gap-2 mb-1.5">
+            <span class="text-[11px] font-black uppercase tracking-wider text-amber-800 flex items-center space-x-1">
+              <span>🔔 IMPORTANT • END CHAT REQUEST</span>
+            </span>
+            <span class="text-[10px] text-amber-700">${msg.timestamp ? formatTime(msg.timestamp) : ''}</span>
+          </div>
+          <p class="text-xs text-slate-700 font-medium leading-relaxed">${escapeHtml(msg.message || 'Senior Mentor requested to end this chat session.')}</p>
+          <div class="mt-2.5">${badgeHtml}</div>
+        </div>`;
+    }
+
     const isMentor = msg.sentBySenior === true || (myUid && msg.senderId === myUid) || (myEmail && msg.senderId?.toLowerCase() === myEmail);
     const time = msg.timestamp ? formatTime(msg.timestamp) : '';
     if (isMentor) {
@@ -1394,6 +1500,10 @@ async function confirmDeleteMessage() {
 
 async function sendChatMessage(text) {
   if (!text?.trim() || !state.activeChatBooking) return;
+  if (isChatReadOnly(state.activeChatBooking)) {
+    showToast('Conversation is completed/read-only.', 'warning');
+    return;
+  }
   const m = state.currentMentor;
   if (!m) { showToast('Dashboard not unlocked.', 'warning'); return; }
   const uid = auth.currentUser?.uid || m.email || "anon";
@@ -1412,6 +1522,91 @@ async function sendChatMessage(text) {
     });
     playChime();
   } catch (err) { showToast('Failed: ' + err.message, 'error'); }
+}
+
+function openEndChatModal() {
+  if (!state.activeChatBooking) return;
+  if (isChatReadOnly(state.activeChatBooking)) {
+    showToast('Conversation is already completed.', 'info');
+    return;
+  }
+  document.getElementById('end-chat-modal')?.classList.remove('hidden');
+  try { if (window.lucide) lucide.createIcons(); } catch (e) {}
+}
+
+function closeEndChatModal() {
+  document.getElementById('end-chat-modal')?.classList.add('hidden');
+}
+
+async function confirmRaiseEndChat() {
+  const booking = state.activeChatBooking;
+  const m = state.currentMentor;
+  if (!booking || !m) return;
+
+  const btn = document.getElementById('confirm-end-chat-btn');
+  const origHtml = btn ? btn.innerHTML : 'Send Request';
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = `<span class="spinner-sm inline-block w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin mr-1"></span><span>Sending...</span>`;
+  }
+
+  try {
+    const now = Date.now();
+    const uid = auth.currentUser?.uid || m.email || 'anon';
+    const chatRoomId = booking.bookingId.trim() || booking.bookingId;
+
+    // 1. Update booking doc in Firestore
+    await updateDoc(doc(db, 'senior_chat_bookings', booking.bookingId), {
+      endChatStatus: 'Pending',
+      endChatRequestedBy: m.name || 'Senior Mentor',
+      endChatRequestedAt: now
+    });
+
+    // 2. Push IMPORTANT End Chat Request into RTDB 1-to-1 chat
+    const newRef = push(ref(rtdb, `oneToOneChats/${chatRoomId}/messages`));
+    await set(newRef, {
+      messageId: newRef.key,
+      senderId: uid,
+      senderName: m.name || 'Senior Mentor',
+      message: `Senior Mentor ${m.name || ''} has requested to end this chat session. Please Accept if your doubts are resolved, or Reject to continue.`,
+      timestamp: now,
+      sentBySenior: true,
+      isRead: false,
+      isImportant: true,
+      messageType: 'END_CHAT_REQUEST',
+      endChatStatus: 'Pending'
+    });
+
+    // 3. Notify student in RTDB /notifications/{userId} if available
+    if (booking.userId) {
+      try {
+        const notifRef = push(ref(rtdb, `notifications/${booking.userId}`));
+        await set(notifRef, {
+          id: notifRef.key,
+          title: 'IMPORTANT: End Chat Request',
+          message: `Mentor ${m.name || ''} requested to end your session (${booking.bookingId}). Open chat to Accept or Reject.`,
+          type: 'BOOKING',
+          actionType: 'NAV_SENIOR_CHAT',
+          bookingId: booking.bookingId,
+          timestamp: now,
+          isRead: false
+        });
+      } catch (e) {}
+    }
+
+    state.activeChatBooking = { ...booking, endChatStatus: 'Pending' };
+    updateChatLockState();
+    showToast('Important End Chat request sent to student!', 'success');
+    closeEndChatModal();
+  } catch (err) {
+    showToast('Failed to send request: ' + err.message, 'error');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = origHtml;
+      try { if (window.lucide) lucide.createIcons(); } catch (e) {}
+    }
+  }
 }
 
 // ==========================================
@@ -1635,6 +1830,11 @@ document.addEventListener('DOMContentLoaded', () => {
   // Delete message modal & click-to-delete on mentor messages
   document.getElementById('cancel-delete-msg-btn')?.addEventListener('click', closeDeleteMsgModal);
   document.getElementById('confirm-delete-msg-btn')?.addEventListener('click', confirmDeleteMessage);
+
+  // Raise End Chat modal
+  document.getElementById('raise-end-chat-btn')?.addEventListener('click', openEndChatModal);
+  document.getElementById('cancel-end-chat-btn')?.addEventListener('click', closeEndChatModal);
+  document.getElementById('confirm-end-chat-btn')?.addEventListener('click', confirmRaiseEndChat);
   document.getElementById('chat-messages-feed')?.addEventListener('click', (e) => {
     // Don't trigger delete if user is highlighting/selecting text to copy
     if (window.getSelection && window.getSelection().toString().trim().length > 0) return;
