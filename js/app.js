@@ -22,8 +22,12 @@ import {
   ref,
   push,
   set,
+  update,
+  remove,
   onValue,
-  off
+  off,
+  onDisconnect,
+  serverTimestamp
 } from './firebase-config.js';
 
 // ==========================================
@@ -37,6 +41,12 @@ const state = {
   registeredMentors: [],
   activeChatBooking: null,
   activeChatListener: null,
+  activeChatPresenceRef: null,
+  activeChatUsersListener: null,
+  activeRoomUsers: {},
+  globalPresenceMap: {},
+  globalPresenceListener: null,
+  connectedListener: null,
   globalChatListener: null,
   pendingRejectBookingId: null,
   pendingPinMentor: null,
@@ -466,8 +476,34 @@ function closeSignOutModal() {
   document.getElementById('signout-modal')?.classList.add('hidden');
 }
 
+function cleanupChatPresence() {
+  if (state.activeChatPresenceRef) {
+    try { remove(state.activeChatPresenceRef); } catch (e) {}
+    state.activeChatPresenceRef = null;
+  }
+  if (state.activeChatUsersListener) {
+    try { off(state.activeChatUsersListener); } catch (e) {}
+    state.activeChatUsersListener = null;
+  }
+  state.activeRoomUsers = {};
+}
+
 function handleSignOut() {
   closeSignOutModal();
+  cleanupChatPresence();
+  if (state.globalPresenceListener) { try { off(state.globalPresenceListener); } catch (e) {} state.globalPresenceListener = null; }
+  if (state.connectedListener) { try { off(state.connectedListener); } catch (e) {} state.connectedListener = null; }
+  const uid = auth.currentUser?.uid;
+  if (uid && state.currentMentor) {
+    try {
+      set(ref(rtdb, `presence/${uid}`), {
+        online: false,
+        lastSeen: serverTimestamp(),
+        userName: state.currentMentor.name || 'Senior Mentor',
+        role: 'Senior Mentor'
+      });
+    } catch (e) {}
+  }
   try { signOut(auth); } catch (e) {}
   if (state.activeChatListener) { off(state.activeChatListener); state.activeChatListener = null; }
   if (state.globalChatListener) { off(state.globalChatListener); state.globalChatListener = null; }
@@ -485,6 +521,7 @@ function handleSignOut() {
 
 // Back to Portal from Dashboard (keep main login, just clear mentor session)
 function backToPortal() {
+  cleanupChatPresence();
   if (state.activeChatListener) { off(state.activeChatListener); state.activeChatListener = null; }
   if (state.globalChatListener) { off(state.globalChatListener); state.globalChatListener = null; }
   state.currentMentor = null;
@@ -494,6 +531,55 @@ function backToPortal() {
   enterPortal();
 }
 
+// Track global presence for mentor and observe students' global online status
+function startGlobalPresence() {
+  if (!state.globalPresenceListener) {
+    try {
+      const pRef = ref(rtdb, 'presence');
+      state.globalPresenceListener = pRef;
+      onValue(pRef, (snap) => {
+        state.globalPresenceMap = snap.val() || {};
+        if (state.currentMentor) {
+          renderChatStudentsList();
+          updateChatOnlineBadge();
+        }
+      }, (err) => console.warn('Presence listener notice:', err.message));
+    } catch (e) {}
+  }
+
+  const uid = auth.currentUser?.uid;
+  if (uid && state.currentMentor && !state.connectedListener) {
+    try {
+      const connectedRef = ref(rtdb, '.info/connected');
+      const userPresenceRef = ref(rtdb, `presence/${uid}`);
+      state.connectedListener = connectedRef;
+      onValue(connectedRef, (snap) => {
+        if (snap.val() === true) {
+          const offlinePayload = {
+            online: false,
+            lastSeen: serverTimestamp(),
+            userName: state.currentMentor?.name || 'Senior Mentor',
+            role: 'Senior Mentor'
+          };
+          const onlinePayload = {
+            online: true,
+            lastSeen: serverTimestamp(),
+            userName: state.currentMentor?.name || 'Senior Mentor',
+            role: 'Senior Mentor'
+          };
+          onDisconnect(userPresenceRef).set(offlinePayload).then(() => {
+            set(userPresenceRef, onlinePayload);
+          }).catch(() => {});
+        }
+      });
+    } catch (e) {}
+  }
+}
+
+window.addEventListener('beforeunload', () => {
+  cleanupChatPresence();
+});
+
 // ==========================================
 // STEP 3: DASHBOARD (After mentor PIN unlock)
 // ==========================================
@@ -501,6 +587,7 @@ function enterDashboard() {
   showView('dashboard');
   updateDashHeader();
   populateProfileForm();
+  startGlobalPresence();
 
   // Show loading spinners in panels until Firebase data arrives
   if (state.bookings.length === 0) {
@@ -1111,15 +1198,42 @@ function renderChatStudentsList() {
 
   container.innerHTML = filtered.map(b => {
     const sel = state.activeChatBooking?.bookingId === b.bookingId;
+    const isOnline = !!(b.userId && state.globalPresenceMap[b.userId]?.online === true);
     return `
       <button onclick="window.openChat('${b.bookingId}')" class="w-full text-left p-3 rounded-xl transition flex items-center space-x-3 ${sel ? 'bg-blue-600 text-white shadow-sm' : 'bg-white hover:bg-slate-100/80 text-slate-900 border border-slate-100'}">
-        <div class="w-10 h-10 rounded-full font-bold flex items-center justify-center text-xs flex-shrink-0 ${sel ? 'bg-white text-blue-600' : 'bg-rose-50 text-rose-600 border border-rose-100'}">${(b.userName || 'ST').substring(0, 2).toUpperCase()}</div>
+        <div class="relative flex-shrink-0">
+          <div class="w-10 h-10 rounded-full font-bold flex items-center justify-center text-xs ${sel ? 'bg-white text-blue-600' : 'bg-rose-50 text-rose-600 border border-rose-100'}">${(b.userName || 'ST').substring(0, 2).toUpperCase()}</div>
+          ${isOnline ? `<span title="Student Online" class="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full bg-emerald-500 border-2 ${sel ? 'border-blue-600' : 'border-white'}"></span>` : ''}
+        </div>
         <div class="min-w-0 flex-1">
           <div class="flex items-center justify-between"><h5 class="font-bold text-xs truncate">${escapeHtml(b.userName || 'Student')}</h5><span class="text-[10px] ${sel ? 'text-blue-100' : 'text-slate-400'} font-medium">${escapeHtml(b.selectedTime ? b.selectedTime.split('-')[0].trim() : '')}</span></div>
-          <p class="text-[11px] truncate mt-0.5 ${sel ? 'text-blue-100' : 'text-slate-500'}">${escapeHtml(b.selectedDate || 'Confirmed')}</p>
+          <p class="text-[11px] truncate mt-0.5 ${sel ? 'text-blue-100' : 'text-slate-500'}">${isOnline ? '🟢 Online • ' : ''}${escapeHtml(b.selectedDate || 'Confirmed')}</p>
         </div>
       </button>`;
   }).join('');
+}
+
+function updateChatOnlineBadge() {
+  const badge = document.getElementById('chat-student-online-badge');
+  const textEl = document.getElementById('chat-student-online-text');
+  if (!badge || !textEl || !state.activeChatBooking) return;
+
+  const myUid = auth.currentUser?.uid || 'anon';
+  const activeInRoom = Object.keys(state.activeRoomUsers || {}).some(
+    k => k !== myUid && state.activeRoomUsers[k] === true
+  );
+  const studentUid = state.activeChatBooking.userId;
+  const globallyOnline = !!(studentUid && state.globalPresenceMap[studentUid]?.online === true);
+
+  if (activeInRoom) {
+    badge.className = 'px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center space-x-1';
+    textEl.textContent = 'Active in Chat now';
+  } else if (globallyOnline) {
+    badge.className = 'px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center space-x-1';
+    textEl.textContent = 'Online';
+  } else {
+    badge.className = 'hidden px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center space-x-1';
+  }
 }
 
 window.openChat = function(bookingId) {
@@ -1130,7 +1244,9 @@ window.openChat = function(bookingId) {
   if (booking.status !== "Confirmed" && booking.status !== "Accepted") { showToast('Chat locked until Confirmed.', 'warning'); return; }
 
   if (state.activeChatListener) { off(state.activeChatListener); state.activeChatListener = null; }
+  cleanupChatPresence();
   state.activeChatBooking = booking;
+  state.lastMessageCount = 0;
   renderChatStudentsList();
 
   document.getElementById('no-chat-chosen').classList.add('hidden');
@@ -1143,6 +1259,23 @@ window.openChat = function(bookingId) {
   s('chat-header-booking-id', booking.bookingId);
   const av = document.getElementById('chat-header-avatar');
   if (av) av.textContent = (booking.userName || 'ST').substring(0, 2).toUpperCase();
+  updateChatOnlineBadge();
+
+  // Register mentor's in-room presence & listen for student's in-room presence
+  const myUid = auth.currentUser?.uid || 'anon';
+  try {
+    const myActiveRef = ref(rtdb, `oneToOneChats/${bookingId}/activeUsers/${myUid}`);
+    state.activeChatPresenceRef = myActiveRef;
+    set(myActiveRef, true).catch(() => {});
+    onDisconnect(myActiveRef).remove().catch(() => {});
+
+    const roomUsersRef = ref(rtdb, `oneToOneChats/${bookingId}/activeUsers`);
+    state.activeChatUsersListener = roomUsersRef;
+    onValue(roomUsersRef, (snap) => {
+      state.activeRoomUsers = snap.val() || {};
+      updateChatOnlineBadge();
+    }, (err) => console.warn('Room activeUsers notice:', err.message));
+  } catch (e) {}
 
   const chatRef = ref(rtdb, `oneToOneChats/${bookingId}/messages`);
   state.activeChatListener = chatRef;
@@ -1156,6 +1289,18 @@ window.openChat = function(bookingId) {
     if (data) Object.keys(data).forEach(k => msgs.push({ messageId: k, ...data[k] }));
     msgs.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
     renderChatMessages(msgs);
+
+    // Mark incoming student messages as read
+    const readUpdates = {};
+    msgs.forEach(m => {
+      if (m.senderId && m.senderId !== myUid && m.isRead !== true && m.messageId) {
+        readUpdates[`${m.messageId}/isRead`] = true;
+      }
+    });
+    if (Object.keys(readUpdates).length > 0) {
+      try { update(chatRef, readUpdates); } catch (e) {}
+    }
+
     if (msgs.length > state.lastMessageCount) {
       const last = msgs[msgs.length - 1];
       if (last && !last.sentBySenior) playChime();
