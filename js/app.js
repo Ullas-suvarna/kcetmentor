@@ -570,7 +570,9 @@ function renderPortalMentorsGrid() {
 
   container.innerHTML = list.map(m => {
     const confirmedCount = state.bookings.filter(b =>
-      b.status === "Confirmed" && b.assignedMentorEmail?.toLowerCase() === m.email?.toLowerCase()
+      (b.status === "Confirmed" || b.status === "Accepted") &&
+      (b.assignedMentorEmail?.toLowerCase() === m.email?.toLowerCase() ||
+       b.mentorName?.toLowerCase().trim() === m.name?.toLowerCase().trim())
     ).length;
     const initial = (m.name || 'M').charAt(0).toUpperCase();
 
@@ -806,18 +808,76 @@ window.switchDashNav = function(navName) {
 };
 
 // ==========================================
-// DATA HELPERS
+// DATA HELPERS (Exact Android App Parity)
 // ==========================================
+
+// Exact isBookingExpired from Models.kt SeniorChatBooking.isExpired()
+function isBookingExpired(booking, nowMs = Date.now()) {
+  if (booking.status === "Completed" || booking.status === "Expired") return true;
+  const msg = (booking.adminMessage || "").toLowerCase();
+  if (
+    booking.status === "Confirmed" &&
+    (msg.includes("continued by admin") || msg.includes("session continued"))
+  ) {
+    return false; // Admin-resumed sessions stay unlocked
+  }
+  try {
+    const parts = (booking.selectedDate || "").trim().split("/").map(Number);
+    const dd = parts[0], mm = parts[1], yyyy = parts[2];
+    if (!dd || !mm || !yyyy) return false;
+    const endDate = new Date(yyyy, mm - 1, dd, 23, 59, 59, 999);
+    const timeParts = (booking.selectedTime || "").split("-");
+    const endStr = (timeParts.length > 1 ? timeParts[1] : booking.selectedTime || "").trim();
+    const match = endStr.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
+    if (match) {
+      let hours = parseInt(match[1], 10);
+      const mins = parseInt(match[2], 10);
+      const ampm = match[3].toUpperCase();
+      if (ampm === "PM" && hours < 12) hours += 12;
+      if (ampm === "AM" && hours === 12) hours = 0;
+      endDate.setHours(hours, mins, 59, 999);
+    }
+    return nowMs > endDate.getTime();
+  } catch (e) {
+    return false;
+  }
+}
+
+// Strict Mentor Booking Isolation (SeniorLiveChatScreen.kt lines 437–481)
+// A mentor ONLY sees bookings explicitly assigned to them by email OR name
+function isMyBooking(booking) {
+  if (!state.currentMentor) return false;
+  const mEmail = (state.currentMentor.email || "").trim().toLowerCase();
+  const mName = (state.currentMentor.name || "").trim().toLowerCase();
+  const aEmail = (booking.assignedMentorEmail || "").trim().toLowerCase();
+  const bMentor = (booking.mentorName || "").trim().toLowerCase();
+  return (aEmail && aEmail === mEmail) || (bMentor && bMentor === mName);
+}
+
 function getMentorBookings() {
-  const email = state.currentMentor?.email?.toLowerCase();
-  const confirmed = state.bookings.filter(b =>
-    b.status === "Confirmed" &&
-    (b.assignedMentorEmail?.toLowerCase() === email || !b.assignedMentorEmail)
+  // Filter to ONLY bookings assigned to this mentor (strict isolation)
+  const mine = state.bookings.filter(b => isMyBooking(b));
+
+  // Confirmed Chats: (status == "Confirmed" || "Accepted") && not expired/completed
+  const confirmed = mine.filter(b =>
+    (b.status === "Confirmed" || b.status === "Accepted") &&
+    b.status !== "Expired" && b.status !== "Completed" &&
+    !isBookingExpired(b)
   );
-  const pending = state.bookings.filter(b =>
-    b.status === "Waiting for Senior Confirmation" || b.status === "Under Verification"
+
+  // Pending Requests: status in pending statuses AND not already accepted
+  const pending = mine.filter(b =>
+    ["Waiting for Senior Confirmation", "Under Verification", "Payment Under Verification"].includes(b.status) &&
+    !(b.adminMessage || "").toLowerCase().includes("accepted by senior mentor")
   );
-  return { confirmed, pending };
+
+  // Expired / Ended sessions
+  const expired = mine.filter(b =>
+    b.status === "Expired" || b.status === "Completed" ||
+    ((b.status === "Confirmed" || b.status === "Accepted") && isBookingExpired(b))
+  );
+
+  return { confirmed, pending, expired };
 }
 
 // ==========================================
@@ -929,7 +989,7 @@ function renderPendingRequests() {
   lucide.createIcons();
 }
 
-// Accept
+// Accept (exact Android: status=Confirmed, adminMessage, mentorName, assignedMentorEmail, rejectionReason="")
 window.acceptBooking = async function(bookingId, studentName) {
   const m = state.currentMentor;
   if (!m) { showToast('Open your dashboard first via PIN.', 'warning'); return; }
@@ -937,9 +997,10 @@ window.acceptBooking = async function(bookingId, studentName) {
   try {
     await updateDoc(doc(db, "senior_chat_bookings", bookingId), {
       status: "Confirmed",
-      assignedMentorEmail: m.email,
+      adminMessage: `Accepted by Senior Mentor ${m.name}`,
       mentorName: m.name,
-      adminMessage: `Accepted by Senior Mentor ${m.name}`
+      assignedMentorEmail: m.email,
+      rejectionReason: ""
     });
     showToast(`Session with ${studentName} confirmed!`, 'success');
     window.switchDashNav('live-chat');
@@ -969,8 +1030,15 @@ async function confirmReject() {
     btn.innerHTML = `<span class="spinner-sm inline-block w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin mr-1"></span><span>Declining...</span>`;
   }
   const reason = document.getElementById('rejection-reason-input')?.value?.trim() || "Slot unavailable";
+  const m = state.currentMentor;
   try {
-    await updateDoc(doc(db, "senior_chat_bookings", id), { status: "Rejected by Mentor", rejectionReason: reason });
+    await updateDoc(doc(db, "senior_chat_bookings", id), {
+      status: "Rejected by Mentor",
+      adminMessage: `Rejected by mentor ${m ? m.name : 'Mentor'}: ${reason}`,
+      mentorName: m ? m.name : '',
+      assignedMentorEmail: m ? m.email : '',
+      rejectionReason: reason
+    });
     showToast('Booking declined.', 'info');
     closeRejectModal();
   } catch (err) {
@@ -1059,7 +1127,7 @@ window.openChat = function(bookingId) {
 
   const booking = state.bookings.find(b => b.bookingId === bookingId);
   if (!booking) { showToast('Booking not found.', 'warning'); return; }
-  if (booking.status !== "Confirmed") { showToast('Chat locked until Confirmed.', 'warning'); return; }
+  if (booking.status !== "Confirmed" && booking.status !== "Accepted") { showToast('Chat locked until Confirmed.', 'warning'); return; }
 
   if (state.activeChatListener) { off(state.activeChatListener); state.activeChatListener = null; }
   state.activeChatBooking = booking;
@@ -1107,9 +1175,10 @@ function renderChatMessages(messages) {
     container.innerHTML = `<div class="text-center py-16 text-slate-400"><i data-lucide="sparkles" class="w-6 h-6 mx-auto mb-2 text-blue-400"></i><p class="text-xs font-semibold text-slate-600">No messages yet.</p><p class="text-[11px] text-slate-400 mt-0.5">Send a greeting or pick a quick tip!</p></div>`;
     lucide.createIcons(); return;
   }
+  const myUid = auth.currentUser?.uid;
   const myEmail = state.currentMentor?.email?.toLowerCase();
   container.innerHTML = messages.map(msg => {
-    const isMentor = msg.sentBySenior === true || msg.senderId?.toLowerCase() === myEmail;
+    const isMentor = msg.sentBySenior === true || (myUid && msg.senderId === myUid) || (myEmail && msg.senderId?.toLowerCase() === myEmail);
     const time = msg.timestamp ? formatTime(msg.timestamp) : '';
     if (isMentor) {
       return `<div class="flex flex-col items-end animate-fade-in"><div class="flex items-center space-x-1.5 mb-1"><span class="text-[10px] font-bold uppercase tracking-wider text-blue-600">You (Senior Mentor)</span><span class="text-[10px] text-slate-400">${time}</span></div><div class="chat-bubble-mentor px-4 py-2.5 max-w-lg text-sm font-normal break-words leading-relaxed">${escapeHtml(msg.message || '')}</div></div>`;
@@ -1124,10 +1193,20 @@ async function sendChatMessage(text) {
   if (!text?.trim() || !state.activeChatBooking) return;
   const m = state.currentMentor;
   if (!m) { showToast('Dashboard not unlocked.', 'warning'); return; }
-  const msgRef = ref(rtdb, `oneToOneChats/${state.activeChatBooking.bookingId}/messages`);
+  const uid = auth.currentUser?.uid || m.email || "anon";
+  const chatRoomId = state.activeChatBooking.bookingId.trim() || state.activeChatBooking.bookingId;
+  const msgRef = ref(rtdb, `oneToOneChats/${chatRoomId}/messages`);
   const newRef = push(msgRef);
   try {
-    await set(newRef, { messageId: newRef.key, senderId: m.email, senderName: m.name, message: text.trim(), timestamp: Date.now(), sentBySenior: true, avatarUrl: "" });
+    await set(newRef, {
+      messageId: newRef.key,
+      senderId: uid,
+      senderName: m.name || "Senior Mentor",
+      message: text.trim(),
+      timestamp: Date.now(),
+      sentBySenior: true,
+      isRead: false
+    });
     playChime();
   } catch (err) { showToast('Failed: ' + err.message, 'error'); }
 }
