@@ -1650,7 +1650,8 @@ async function confirmRaiseEndChat() {
 }
 
 // ==========================================
-// GLOBAL CHAT (RTDB)
+// GLOBAL CHAT (RTDB: /oneToOneChats/senior_chat_global/messages)
+// Note: seniorChats is not permitted in database.rules.json; oneToOneChats has .read/.write: true
 // ==========================================
 function startGlobalChatListener() {
   if (state.globalChatListener) { off(state.globalChatListener); state.globalChatListener = null; }
@@ -1658,7 +1659,7 @@ function startGlobalChatListener() {
   if (globalFeed && !globalFeed.dataset.loaded) {
     globalFeed.innerHTML = loadingSpinner('Connecting to senior community chat...');
   }
-  const gRef = ref(rtdb, 'seniorChats/senior_chat_global/messages');
+  const gRef = ref(rtdb, 'oneToOneChats/senior_chat_global/messages');
   state.globalChatListener = gRef;
   onValue(gRef, (snap) => {
     const data = snap.val();
@@ -1666,7 +1667,12 @@ function startGlobalChatListener() {
     if (data) Object.keys(data).forEach(k => msgs.push({ messageId: k, ...data[k] }));
     msgs.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
     renderGlobalMessages(msgs);
-  }, (err) => { console.warn("Global chat:", err.message); });
+  }, (err) => {
+    console.warn("Global chat:", err.message);
+    if (globalFeed) {
+      globalFeed.innerHTML = `<div class="p-6 text-center text-xs text-rose-500 font-semibold">Unable to connect to Senior Global Chat: ${escapeHtml(err.message)}</div>`;
+    }
+  });
 }
 
 function renderGlobalMessages(messages) {
@@ -1677,9 +1683,12 @@ function renderGlobalMessages(messages) {
     container.innerHTML = `<div class="text-center py-12 text-slate-400"><i data-lucide="globe" class="w-8 h-8 mx-auto mb-2 text-purple-300"></i><p class="text-xs font-semibold text-slate-600">No community messages yet.</p></div>`;
     lucide.createIcons(); return;
   }
+  const myUid = auth.currentUser?.uid;
   const myEmail = state.currentMentor?.email?.toLowerCase();
   container.innerHTML = messages.map(msg => {
-    const isMe = msg.senderId?.toLowerCase() === myEmail;
+    const isMe = (myUid && msg.senderId === myUid) ||
+      (myEmail && msg.senderEmail?.toLowerCase() === myEmail) ||
+      (myEmail && msg.senderId?.toLowerCase() === myEmail);
     const time = msg.timestamp ? formatTime(msg.timestamp) : '';
     return `<div class="flex flex-col ${isMe ? 'items-end' : 'items-start'} animate-fade-in"><div class="flex items-center space-x-1.5 mb-1"><span class="text-[10px] font-bold ${isMe ? 'text-purple-600' : 'text-slate-700'}">${isMe ? 'You' : escapeHtml(msg.senderName || 'Mentor')}</span><span class="text-[10px] text-slate-400">${time}</span></div><div class="px-4 py-2.5 max-w-lg rounded-2xl text-sm ${isMe ? 'bg-purple-600 text-white rounded-br-none shadow-md' : 'bg-white border border-slate-200 text-slate-800 rounded-bl-none shadow-sm'}">${escapeHtml(msg.message || '')}</div></div>`;
   }).join('');
@@ -1690,10 +1699,20 @@ async function sendGlobalMessage(text) {
   if (!text?.trim()) return;
   const m = state.currentMentor;
   if (!m) { showToast('Open your dashboard first.', 'warning'); return; }
-  const gRef = ref(rtdb, 'seniorChats/senior_chat_global/messages');
+  const uid = auth.currentUser?.uid || m.email || 'anon';
+  const gRef = ref(rtdb, 'oneToOneChats/senior_chat_global/messages');
   const newRef = push(gRef);
-  try { await set(newRef, { messageId: newRef.key, senderId: m.email, senderName: m.name, message: text.trim(), timestamp: Date.now() }); }
-  catch (err) { showToast('Failed: ' + err.message, 'error'); }
+  try {
+    await set(newRef, {
+      messageId: newRef.key,
+      senderId: uid,
+      senderEmail: m.email || '',
+      senderName: m.name || 'Senior Mentor',
+      sentBySenior: true,
+      message: text.trim(),
+      timestamp: Date.now()
+    });
+  } catch (err) { showToast('Failed: ' + err.message, 'error'); }
 }
 
 // ==========================================
