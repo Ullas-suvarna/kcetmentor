@@ -519,7 +519,32 @@
                   <span id="chat-header-booking-id" class="font-mono text-xs font-semibold text-slate-700 bg-slate-100 px-2 py-1 rounded-md">BK_0000</span>
                 </div>
               </div>
+              <!-- Topic Filter Chips (1-to-1 Chat) -->
+              <div id="chat-topic-chips" class="px-6 py-2 bg-white border-b border-slate-100 flex items-center space-x-2 overflow-x-auto flex-shrink-0">
+                <button type="button" data-chat-topic="All" class="chat-topic-chip px-3 py-1 rounded-full text-xs font-bold bg-blue-600 text-white transition flex-shrink-0">All</button>
+                <button type="button" data-chat-topic="General" class="chat-topic-chip px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-600 hover:bg-slate-200 transition flex-shrink-0">General</button>
+                <button type="button" data-chat-topic="Doubts" class="chat-topic-chip px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-600 hover:bg-slate-200 transition flex-shrink-0">Doubts</button>
+                <button type="button" data-chat-topic="Counselling Tips" class="chat-topic-chip px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-600 hover:bg-slate-200 transition flex-shrink-0">Counselling Tips</button>
+                <button type="button" data-chat-topic="Rank Strategy" class="chat-topic-chip px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-600 hover:bg-slate-200 transition flex-shrink-0">Rank Strategy</button>
+                <button type="button" data-chat-topic="Important" class="chat-topic-chip px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-600 hover:bg-slate-200 transition flex-shrink-0">Important</button>
+              </div>
+              <!-- Pinned Message Strip (1-to-1 Chat) -->
+              <div id="chat-pinned-msg-strip" class="hidden px-6 py-2 bg-amber-50/90 border-b border-amber-200 text-xs text-amber-900 flex items-center justify-between gap-2 flex-shrink-0">
+                <div class="flex items-center space-x-2 truncate">
+                  <span class="font-black text-[10px] uppercase bg-amber-200 text-amber-900 px-1.5 py-0.5 rounded">PINNED</span>
+                  <span id="chat-pinned-msg-text" class="font-medium truncate"></span>
+                </div>
+              </div>
               <div id="chat-messages-feed" class="flex-1 overflow-y-auto p-6 space-y-4"></div>
+              <!-- Live Typing Indicator (1-to-1 Chat) -->
+              <div id="chat-typing-indicator" class="hidden px-6 py-1.5 bg-slate-50 border-t border-slate-100 flex items-center space-x-2 text-xs text-blue-700 font-semibold flex-shrink-0">
+                <span class="flex space-x-1">
+                  <span class="w-1.5 h-1.5 bg-blue-500 rounded-full animate-bounce"></span>
+                  <span class="w-1.5 h-1.5 bg-blue-500 rounded-full animate-bounce" style="animation-delay: 0.15s"></span>
+                  <span class="w-1.5 h-1.5 bg-blue-500 rounded-full animate-bounce" style="animation-delay: 0.3s"></span>
+                </span>
+                <span id="chat-typing-text">Student is typing...</span>
+              </div>
               <div id="chat-readonly-banner" class="hidden px-6 py-3.5 bg-slate-100 border-t border-slate-200 flex items-center justify-center space-x-2 text-xs font-semibold text-slate-600 flex-shrink-0">
                 <i data-lucide="lock" class="w-4 h-4 text-rose-500 flex-shrink-0"></i>
                 <span id="chat-readonly-text">Conversation Completed — Chat is read-only. You can still view the history above.</span>
@@ -530,8 +555,25 @@
                 <button class="canned-tip-btn text-xs bg-white hover:bg-blue-50 hover:text-blue-600 text-slate-600 border border-slate-200 px-3 py-1 rounded-lg flex-shrink-0 transition">🎯 Let's review your KCET target rank & plan</button>
                 <button class="canned-tip-btn text-xs bg-white hover:bg-blue-50 hover:text-blue-600 text-slate-600 border border-slate-200 px-3 py-1 rounded-lg flex-shrink-0 transition">📝 Share your doubts or questions here</button>
               </div>
-              <div id="chat-input-bar" class="p-4 bg-white border-t border-slate-200 flex-shrink-0">
-                <form id="chat-send-form" class="flex items-center space-x-3">
+              <div id="chat-input-bar" class="p-4 bg-white border-t border-slate-200 flex-shrink-0 space-y-2">
+                <!-- Reply Preview Banner (1-to-1 Chat) -->
+                <div id="chat-reply-banner" class="hidden px-3.5 py-2 bg-blue-50 border-l-4 border-blue-600 rounded-xl flex items-center justify-between gap-2">
+                  <div class="min-w-0">
+                    <p class="text-[10px] font-bold text-blue-700 uppercase">Replying to <span id="chat-reply-sender"></span></p>
+                    <p id="chat-reply-preview" class="text-xs text-slate-600 truncate"></p>
+                  </div>
+                  <button type="button" id="chat-cancel-reply-btn" class="p-1 text-slate-400 hover:text-slate-700 rounded-lg">
+                    <i data-lucide="x" class="w-4 h-4"></i>
+                  </button>
+                </div>
+                <form id="chat-send-form" class="flex items-center space-x-2">
+                  <select id="chat-topic-select" class="px-3 py-3 bg-slate-50 border border-slate-200 rounded-2xl text-xs font-bold text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-600">
+                    <option value="General">General</option>
+                    <option value="Doubts">Doubts</option>
+                    <option value="Counselling Tips">Counselling Tips</option>
+                    <option value="Rank Strategy">Rank Strategy</option>
+                    <option value="Important">Important</option>
+                  </select>
                   <input type="text" id="chat-message-input" autocomplete="off" placeholder="Type your mentor guidance message... (Press Enter to send)"
                     class="flex-1 px-4 py-3 bg-slate-50 border border-slate-200 rounded-2xl text-sm focus:outline-none focus:bg-white focus:ring-2 focus:ring-blue-600 transition" />
                   <button type="submit" class="px-5 py-3 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-2xl shadow-md transition flex items-center space-x-2">

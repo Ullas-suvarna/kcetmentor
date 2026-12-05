@@ -43,7 +43,13 @@ const state = {
   activeChatListener: null,
   activeChatPresenceRef: null,
   activeChatUsersListener: null,
+  activeChatTypingListener: null,
   activeRoomUsers: {},
+  chatMessages: [],
+  chatTopicFilter: 'All',
+  chatReplyTo: null,
+  chatTypingTimer: null,
+  chatTypingActive: false,
   globalPresenceMap: {},
   globalPresenceListener: null,
   connectedListener: null,
@@ -499,6 +505,11 @@ function closeSignOutModal() {
 }
 
 function cleanupChatPresence() {
+  if (state.chatTypingTimer) { clearTimeout(state.chatTypingTimer); state.chatTypingTimer = null; }
+  if (state.chatTypingActive && state.activeChatBooking && auth.currentUser?.uid) {
+    try { remove(ref(rtdb, `oneToOneChats/${state.activeChatBooking.bookingId}/typing/${auth.currentUser.uid}`)); } catch (e) {}
+  }
+  state.chatTypingActive = false;
   if (state.activeChatPresenceRef) {
     try { remove(state.activeChatPresenceRef); } catch (e) {}
     state.activeChatPresenceRef = null;
@@ -507,6 +518,11 @@ function cleanupChatPresence() {
     try { off(state.activeChatUsersListener); } catch (e) {}
     state.activeChatUsersListener = null;
   }
+  if (state.activeChatTypingListener) {
+    try { off(state.activeChatTypingListener); } catch (e) {}
+    state.activeChatTypingListener = null;
+  }
+  document.getElementById('chat-typing-indicator')?.classList.add('hidden');
   state.activeRoomUsers = {};
 }
 
@@ -1382,6 +1398,8 @@ window.openChat = function(bookingId) {
   cleanupChatPresence();
   state.activeChatBooking = booking;
   state.lastMessageCount = 0;
+  state.chatMessages = [];
+  clearChatReply();
   renderChatStudentsList();
 
   document.getElementById('no-chat-chosen').classList.add('hidden');
@@ -1397,7 +1415,7 @@ window.openChat = function(bookingId) {
   updateChatOnlineBadge();
   updateChatLockState();
 
-  // Register mentor's in-room presence & listen for student's in-room presence
+  // Register mentor's in-room presence & listen for student's in-room presence + typing
   const myUid = auth.currentUser?.uid || 'anon';
   try {
     const myActiveRef = ref(rtdb, `oneToOneChats/${bookingId}/activeUsers/${myUid}`);
@@ -1411,6 +1429,26 @@ window.openChat = function(bookingId) {
       state.activeRoomUsers = snap.val() || {};
       updateChatOnlineBadge();
     }, (err) => console.warn('Room activeUsers notice:', err.message));
+
+    const roomTypingRef = ref(rtdb, `oneToOneChats/${bookingId}/typing`);
+    state.activeChatTypingListener = roomTypingRef;
+    onValue(roomTypingRef, (snap) => {
+      const data = snap.val() || {};
+      const now = Date.now();
+      const activeNames = Object.values(data)
+        .filter(t => t && t.isTyping === true && t.uid !== myUid && (now - (t.lastTypingAt || 0)) <= 15000)
+        .map(t => (t.name || booking.userName || 'Student').trim());
+      const box = document.getElementById('chat-typing-indicator');
+      const txt = document.getElementById('chat-typing-text');
+      if (box && txt) {
+        if (activeNames.length === 0) {
+          box.classList.add('hidden');
+        } else {
+          txt.textContent = `${activeNames[0]} is typing...`;
+          box.classList.remove('hidden');
+        }
+      }
+    }, (err) => console.warn('Room typing notice:', err.message));
   } catch (e) {}
 
   const chatRef = ref(rtdb, `oneToOneChats/${bookingId}/messages`);
@@ -1424,13 +1462,16 @@ window.openChat = function(bookingId) {
     const msgs = [];
     if (data) Object.keys(data).forEach(k => msgs.push({ messageId: k, ...data[k] }));
     msgs.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+    state.chatMessages = msgs;
     renderChatMessages(msgs);
 
-    // Mark incoming student messages as read
+    // Mark incoming student messages as delivered & read
     const readUpdates = {};
     msgs.forEach(m => {
-      if (m.senderId && m.senderId !== myUid && m.isRead !== true && m.messageId) {
-        readUpdates[`${m.messageId}/isRead`] = true;
+      if (m.senderId && m.senderId !== myUid && m.messageId) {
+        if (m.isRead !== true) readUpdates[`${m.messageId}/isRead`] = true;
+        if (!m.deliveredTo || m.deliveredTo[myUid] !== true) readUpdates[`${m.messageId}/deliveredTo/${myUid}`] = true;
+        if (!m.readBy || m.readBy[myUid] !== true) readUpdates[`${m.messageId}/readBy/${myUid}`] = true;
       }
     });
     if (Object.keys(readUpdates).length > 0) {
@@ -1449,17 +1490,122 @@ window.openChat = function(bookingId) {
   setTimeout(() => document.getElementById('chat-message-input')?.focus(), 100);
 };
 
+function setChatReply(msgId, senderName, previewText) {
+  state.chatReplyTo = { messageId: msgId, senderName, preview: previewText };
+  const banner = document.getElementById('chat-reply-banner');
+  const sEl = document.getElementById('chat-reply-sender');
+  const pEl = document.getElementById('chat-reply-preview');
+  if (sEl) sEl.textContent = senderName || 'User';
+  if (pEl) pEl.textContent = previewText || '';
+  banner?.classList.remove('hidden');
+  document.getElementById('chat-message-input')?.focus();
+  try { if (window.lucide) lucide.createIcons(); } catch (e) {}
+}
+
+function clearChatReply() {
+  state.chatReplyTo = null;
+  document.getElementById('chat-reply-banner')?.classList.add('hidden');
+}
+
+function updateOneToOneTypingStatus(isTyping) {
+  const uid = auth.currentUser?.uid;
+  const m = state.currentMentor;
+  const booking = state.activeChatBooking;
+  if (!uid || !m || !booking) return;
+  const typingRef = ref(rtdb, `oneToOneChats/${booking.bookingId}/typing/${uid}`);
+  if (isTyping) {
+    try {
+      onDisconnect(typingRef).remove().catch(() => {});
+      set(typingRef, {
+        uid,
+        name: m.name || 'Senior Mentor',
+        isTyping: true,
+        lastTypingAt: Date.now()
+      }).catch(() => {});
+    } catch (e) {}
+  } else {
+    try { remove(typingRef).catch(() => {}); } catch (e) {}
+  }
+}
+
+function handleChatTypingInput(val) {
+  if (!state.activeChatBooking || isChatReadOnly(state.activeChatBooking)) return;
+  if (!val || !val.trim()) {
+    if (state.chatTypingTimer) clearTimeout(state.chatTypingTimer);
+    if (state.chatTypingActive) {
+      state.chatTypingActive = false;
+      updateOneToOneTypingStatus(false);
+    }
+    return;
+  }
+  if (!state.chatTypingActive) {
+    state.chatTypingActive = true;
+    updateOneToOneTypingStatus(true);
+  }
+  if (state.chatTypingTimer) clearTimeout(state.chatTypingTimer);
+  state.chatTypingTimer = setTimeout(() => {
+    state.chatTypingActive = false;
+    updateOneToOneTypingStatus(false);
+  }, 2500);
+}
+
+async function togglePinChatMessage(msgId) {
+  const booking = state.activeChatBooking;
+  if (!booking || !msgId) return;
+  const found = state.chatMessages.find(m => m.messageId === msgId);
+  if (!found) return;
+  try {
+    await set(ref(rtdb, `oneToOneChats/${booking.bookingId}/messages/${msgId}/isPinned`), !found.isPinned);
+    showToast(!found.isPinned ? 'Message pinned.' : 'Message unpinned.', 'info');
+  } catch (e) {
+    showToast('Failed to pin message.', 'error');
+  }
+}
+
+function getOneToOneTickHtml(msg) {
+  const senderId = msg.senderId || '';
+  const readKeys = Object.keys(msg.readBy || {}).filter(k => k !== senderId && msg.readBy[k] === true);
+  const delivKeys = Object.keys(msg.deliveredTo || {}).filter(k => k !== senderId && msg.deliveredTo[k] === true);
+  if (msg.isRead === true || readKeys.length > 0) {
+    return `<span class="text-[11px] font-bold text-sky-300 ml-1.5" title="Seen">✓✓</span>`;
+  }
+  if (delivKeys.length > 0) {
+    return `<span class="text-[11px] font-bold text-blue-200/85 ml-1.5" title="Delivered">✓✓</span>`;
+  }
+  return `<span class="text-[11px] font-bold text-blue-200/65 ml-1.5" title="Sent">✓</span>`;
+}
+
 function renderChatMessages(messages) {
   const container = document.getElementById('chat-messages-feed');
   if (!container) return;
-  if (messages.length === 0) {
-    container.innerHTML = `<div class="text-center py-16 text-slate-400"><i data-lucide="sparkles" class="w-6 h-6 mx-auto mb-2 text-blue-400"></i><p class="text-xs font-semibold text-slate-600">No messages yet.</p><p class="text-[11px] text-slate-400 mt-0.5">Send a greeting or pick a quick tip!</p></div>`;
+
+  // Pinned strip
+  const pinnedMsgs = messages.filter(m => m.isPinned === true);
+  const pinnedStrip = document.getElementById('chat-pinned-msg-strip');
+  const pinnedText = document.getElementById('chat-pinned-msg-text');
+  if (pinnedStrip && pinnedText) {
+    if (pinnedMsgs.length > 0) {
+      const latestPin = pinnedMsgs[pinnedMsgs.length - 1];
+      pinnedText.textContent = `${latestPin.senderName || 'Message'}: ${latestPin.message || ''}`;
+      pinnedStrip.classList.remove('hidden');
+    } else {
+      pinnedStrip.classList.add('hidden');
+    }
+  }
+
+  const topic = state.chatTopicFilter || 'All';
+  const filtered = topic === 'All'
+    ? messages
+    : messages.filter(m => m.messageType === 'END_CHAT_REQUEST' || m.isImportant === true || (m.topicTag || 'General').toLowerCase() === topic.toLowerCase());
+
+  if (filtered.length === 0) {
+    container.innerHTML = `<div class="text-center py-16 text-slate-400"><i data-lucide="sparkles" class="w-6 h-6 mx-auto mb-2 text-blue-400"></i><p class="text-xs font-semibold text-slate-600">${messages.length === 0 ? 'No messages yet.' : 'No messages in ' + escapeHtml(topic) + ' yet.'}</p><p class="text-[11px] text-slate-400 mt-0.5">Send a greeting or pick a quick tip!</p></div>`;
     lucide.createIcons(); return;
   }
   const myUid = auth.currentUser?.uid;
   const myEmail = state.currentMentor?.email?.toLowerCase();
   const bookingEndStatus = state.activeChatBooking?.endChatStatus || '';
-  container.innerHTML = messages.map(msg => {
+  container.innerHTML = filtered.map(msg => {
     // Special IMPORTANT card for End Chat Requests
     if (msg.messageType === 'END_CHAT_REQUEST' || msg.isImportant === true) {
       const reqStatus = msg.endChatStatus || bookingEndStatus || 'Pending';
@@ -1484,29 +1630,72 @@ function renderChatMessages(messages) {
 
     const isMentor = msg.sentBySenior === true || (myUid && msg.senderId === myUid) || (myEmail && msg.senderId?.toLowerCase() === myEmail);
     const time = msg.timestamp ? formatTime(msg.timestamp) : '';
+    const topicBadge = msg.topicTag && msg.topicTag !== 'General'
+      ? `<span class="px-1.5 py-0.5 rounded bg-blue-100 text-blue-700 text-[9px] font-bold">${escapeHtml(msg.topicTag)}</span>`
+      : '';
+    const pinBadge = msg.isPinned ? `<span class="text-[10px]" title="Pinned">📌</span>` : '';
+
     if (isMentor) {
-      const readTick = msg.isRead === true
-        ? `<span class="text-[11px] font-bold text-sky-300 ml-1.5" title="Read">✓✓</span>`
-        : `<span class="text-[11px] font-bold text-blue-200/75 ml-1.5" title="Sent">✓</span>`;
+      const readTick = getOneToOneTickHtml(msg);
+      const replyBlock = msg.replyToMessageId
+        ? `<div class="mb-1.5 px-2.5 py-1.5 rounded-xl text-[11px] border-l-2 bg-blue-700/50 border-blue-200 text-blue-100"><span class="font-bold block text-[10px]">${escapeHtml(msg.replyToSenderName || 'User')}</span><span class="line-clamp-1">${escapeHtml(msg.replyToPreview || '')}</span></div>`
+        : '';
       return `
         <div class="flex flex-col items-end animate-fade-in group">
           <div class="flex items-center space-x-1.5 mb-1">
+            ${pinBadge}${topicBadge}
             <span class="text-[10px] font-bold uppercase tracking-wider text-blue-600">You (Senior Mentor)</span>
             <span class="text-[10px] text-slate-400">${time}</span>
           </div>
-          <div class="flex items-center space-x-2 max-w-full">
+          <div class="flex items-center space-x-1 max-w-full">
+            <button type="button" data-chat-reply-id="${escapeHtml(msg.messageId || '')}" title="Reply"
+              class="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 rounded-full text-slate-400 hover:text-blue-600 hover:bg-blue-50 transition flex-shrink-0">
+              <i data-lucide="reply" class="w-3.5 h-3.5 pointer-events-none"></i>
+            </button>
+            <button type="button" data-chat-pin-id="${escapeHtml(msg.messageId || '')}" title="${msg.isPinned ? 'Unpin' : 'Pin'}"
+              class="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 rounded-full text-slate-400 hover:text-amber-600 hover:bg-amber-50 transition flex-shrink-0">
+              <i data-lucide="pin" class="w-3.5 h-3.5 pointer-events-none"></i>
+            </button>
             <button type="button" data-delete-msg-id="${escapeHtml(msg.messageId || '')}" title="Delete message"
               class="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 rounded-full text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition flex-shrink-0">
               <i data-lucide="trash-2" class="w-3.5 h-3.5 pointer-events-none"></i>
             </button>
             <div data-delete-msg-id="${escapeHtml(msg.messageId || '')}" title="Click to delete message"
               class="chat-bubble-mentor px-4 py-2.5 max-w-lg text-sm font-normal break-words leading-relaxed cursor-pointer hover:brightness-95 transition">
+              ${replyBlock}
               <span>${escapeHtml(msg.message || '')}</span>${readTick}
             </div>
           </div>
         </div>`;
     } else {
-      return `<div class="flex items-start space-x-3 animate-fade-in"><div class="w-8 h-8 rounded-full bg-slate-200 text-slate-700 font-bold flex items-center justify-center text-xs flex-shrink-0 mt-1">${(msg.senderName || 'ST').substring(0, 2).toUpperCase()}</div><div class="flex flex-col items-start"><div class="flex items-center space-x-1.5 mb-1"><span class="text-[11px] font-bold text-slate-800">${escapeHtml(msg.senderName || 'Student')}</span><span class="text-[10px] text-slate-400">${time}</span></div><div class="chat-bubble-student px-4 py-2.5 max-w-lg text-sm font-normal break-words leading-relaxed">${escapeHtml(msg.message || '')}</div></div></div>`;
+      const replyBlock = msg.replyToMessageId
+        ? `<div class="mb-1.5 px-2.5 py-1.5 rounded-xl text-[11px] border-l-2 bg-slate-100 border-blue-500 text-slate-600"><span class="font-bold block text-[10px]">${escapeHtml(msg.replyToSenderName || 'User')}</span><span class="line-clamp-1">${escapeHtml(msg.replyToPreview || '')}</span></div>`
+        : '';
+      return `
+        <div class="flex items-start space-x-3 animate-fade-in group">
+          <div class="w-8 h-8 rounded-full bg-slate-200 text-slate-700 font-bold flex items-center justify-center text-xs flex-shrink-0 mt-1">${(msg.senderName || 'ST').substring(0, 2).toUpperCase()}</div>
+          <div class="flex flex-col items-start max-w-full">
+            <div class="flex items-center space-x-1.5 mb-1">
+              ${pinBadge}${topicBadge}
+              <span class="text-[11px] font-bold text-slate-800">${escapeHtml(msg.senderName || 'Student')}</span>
+              <span class="text-[10px] text-slate-400">${time}</span>
+            </div>
+            <div class="flex items-center space-x-1 max-w-full">
+              <div class="chat-bubble-student px-4 py-2.5 max-w-lg text-sm font-normal break-words leading-relaxed">
+                ${replyBlock}
+                <span>${escapeHtml(msg.message || '')}</span>
+              </div>
+              <button type="button" data-chat-reply-id="${escapeHtml(msg.messageId || '')}" title="Reply"
+                class="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 rounded-full text-slate-400 hover:text-blue-600 hover:bg-blue-50 transition flex-shrink-0">
+                <i data-lucide="reply" class="w-3.5 h-3.5 pointer-events-none"></i>
+              </button>
+              <button type="button" data-chat-pin-id="${escapeHtml(msg.messageId || '')}" title="${msg.isPinned ? 'Unpin' : 'Pin'}"
+                class="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 rounded-full text-slate-400 hover:text-amber-600 hover:bg-amber-50 transition flex-shrink-0">
+                <i data-lucide="pin" class="w-3.5 h-3.5 pointer-events-none"></i>
+              </button>
+            </div>
+          </div>
+        </div>`;
     }
   }).join('');
   try { if (window.lucide) lucide.createIcons(); } catch (e) {}
@@ -1565,6 +1754,8 @@ async function sendChatMessage(text) {
   if (!m) { showToast('Dashboard not unlocked.', 'warning'); return; }
   const uid = auth.currentUser?.uid || m.email || "anon";
   const chatRoomId = state.activeChatBooking.bookingId.trim() || state.activeChatBooking.bookingId;
+  const topicTag = document.getElementById('chat-topic-select')?.value || 'General';
+  const reply = state.chatReplyTo;
   const msgRef = ref(rtdb, `oneToOneChats/${chatRoomId}/messages`);
   const newRef = push(msgRef);
   try {
@@ -1575,8 +1766,19 @@ async function sendChatMessage(text) {
       message: text.trim(),
       timestamp: Date.now(),
       sentBySenior: true,
-      isRead: false
+      isRead: false,
+      topicTag,
+      replyToMessageId: reply?.messageId || '',
+      replyToSenderName: reply?.senderName || '',
+      replyToPreview: reply?.preview || '',
+      isPinned: false,
+      deliveredTo: {},
+      readBy: {}
     });
+    clearChatReply();
+    if (state.chatTypingTimer) clearTimeout(state.chatTypingTimer);
+    state.chatTypingActive = false;
+    updateOneToOneTypingStatus(false);
     playChime();
   } catch (err) { showToast('Failed: ' + err.message, 'error'); }
 }
@@ -2250,6 +2452,19 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('cancel-end-chat-btn')?.addEventListener('click', closeEndChatModal);
   document.getElementById('confirm-end-chat-btn')?.addEventListener('click', confirmRaiseEndChat);
   document.getElementById('chat-messages-feed')?.addEventListener('click', (e) => {
+    const replyBtn = e.target.closest('[data-chat-reply-id]');
+    if (replyBtn) {
+      const msgId = replyBtn.getAttribute('data-chat-reply-id');
+      const found = state.chatMessages.find(m => m.messageId === msgId);
+      if (found) setChatReply(found.messageId, found.senderName || 'User', found.message || '');
+      return;
+    }
+    const pinBtn = e.target.closest('[data-chat-pin-id]');
+    if (pinBtn) {
+      const msgId = pinBtn.getAttribute('data-chat-pin-id');
+      if (msgId) togglePinChatMessage(msgId);
+      return;
+    }
     // Don't trigger delete if user is highlighting/selecting text to copy
     if (window.getSelection && window.getSelection().toString().trim().length > 0) return;
     const target = e.target.closest('[data-delete-msg-id]');
@@ -2259,6 +2474,21 @@ document.addEventListener('DOMContentLoaded', () => {
     const row = target.closest('.group');
     const bubble = row?.querySelector('.chat-bubble-mentor');
     openDeleteMsgModal(msgId, bubble?.textContent || '');
+  });
+  document.getElementById('chat-message-input')?.addEventListener('input', (e) => {
+    handleChatTypingInput(e.target.value);
+  });
+  document.getElementById('chat-cancel-reply-btn')?.addEventListener('click', clearChatReply);
+  document.querySelectorAll('.chat-topic-chip').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.chatTopicFilter = btn.getAttribute('data-chat-topic') || 'All';
+      document.querySelectorAll('.chat-topic-chip').forEach(b => {
+        b.className = b === btn
+          ? 'chat-topic-chip px-3 py-1 rounded-full text-xs font-bold bg-blue-600 text-white transition flex-shrink-0'
+          : 'chat-topic-chip px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-600 hover:bg-slate-200 transition flex-shrink-0';
+      });
+      renderChatMessages(state.chatMessages);
+    });
   });
 
   // Sign Out confirmation modal
