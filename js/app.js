@@ -48,6 +48,8 @@ const state = {
   globalPresenceListener: null,
   connectedListener: null,
   globalChatListener: null,
+  globalChatControlsListener: null,
+  globalChatControl: { isChatPaused: false, pauseReason: '', pinnedNotice: '' },
   pendingRejectBookingId: null,
   pendingDeleteMessageId: null,
   pendingPinMentor: null,
@@ -1529,41 +1531,6 @@ async function sendChatMessage(text) {
   } catch (err) { showToast('Failed: ' + err.message, 'error'); }
 }
 
-function openClearChatModal() {
-  if (!state.activeChatBooking) return;
-  document.getElementById('clear-chat-modal')?.classList.remove('hidden');
-  try { if (window.lucide) lucide.createIcons(); } catch (e) {}
-}
-
-function closeClearChatModal() {
-  document.getElementById('clear-chat-modal')?.classList.add('hidden');
-}
-
-async function confirmClearChat() {
-  const booking = state.activeChatBooking;
-  if (!booking) return;
-  const btn = document.getElementById('confirm-clear-chat-btn');
-  const origHtml = btn ? btn.innerHTML : 'Clear Chat';
-  if (btn) {
-    btn.disabled = true;
-    btn.innerHTML = `<span class="spinner-sm inline-block w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin mr-1"></span><span>Clearing...</span>`;
-  }
-  try {
-    const chatRoomId = booking.bookingId.trim() || booking.bookingId;
-    await remove(ref(rtdb, `oneToOneChats/${chatRoomId}/messages`));
-    showToast('Chat messages cleared.', 'info');
-    closeClearChatModal();
-  } catch (err) {
-    showToast('Failed to clear chat: ' + err.message, 'error');
-  } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.innerHTML = origHtml;
-      try { if (window.lucide) lucide.createIcons(); } catch (e) {}
-    }
-  }
-}
-
 function openEndChatModal() {
   if (!state.activeChatBooking) return;
   if (isChatReadOnly(state.activeChatBooking)) {
@@ -1650,15 +1617,66 @@ async function confirmRaiseEndChat() {
 }
 
 // ==========================================
-// GLOBAL CHAT (RTDB: /oneToOneChats/senior_chat_global/messages)
-// Note: seniorChats is not permitted in database.rules.json; oneToOneChats has .read/.write: true
+// GLOBAL CHAT (RTDB: /oneToOneChats/senior_chat_global/messages + /controls)
+// Permanent history + localStorage cache + Admin Pause/Pin controls
 // ==========================================
+function applyGlobalChatControlsUI() {
+  const ctrl = state.globalChatControl || {};
+  const pinnedBanner = document.getElementById('global-pinned-notice');
+  const pinnedText = document.getElementById('global-pinned-text');
+  const pausedBanner = document.getElementById('global-paused-banner');
+  const pausedText = document.getElementById('global-paused-text');
+  const inputBar = document.getElementById('global-chat-input-bar');
+
+  if (ctrl.pinnedNotice && ctrl.pinnedNotice.trim()) {
+    pinnedBanner?.classList.remove('hidden');
+    if (pinnedText) pinnedText.textContent = ctrl.pinnedNotice.trim();
+  } else {
+    pinnedBanner?.classList.add('hidden');
+  }
+
+  if (ctrl.isChatPaused === true) {
+    pausedBanner?.classList.remove('hidden');
+    if (pausedText) {
+      pausedText.textContent = ctrl.pauseReason?.trim()
+        ? `Senior Global Chat paused by Admin: ${ctrl.pauseReason.trim()}`
+        : 'Senior Global Chat is currently paused by Admin.';
+    }
+    inputBar?.classList.add('hidden');
+  } else {
+    pausedBanner?.classList.add('hidden');
+    inputBar?.classList.remove('hidden');
+  }
+}
+
 function startGlobalChatListener() {
   if (state.globalChatListener) { off(state.globalChatListener); state.globalChatListener = null; }
+  if (state.globalChatControlsListener) { off(state.globalChatControlsListener); state.globalChatControlsListener = null; }
+
   const globalFeed = document.getElementById('global-messages-feed');
+  // Instant render from permanent local cache while live RTDB syncs
+  try {
+    const cached = localStorage.getItem('kcet_senior_global_chat_cache');
+    if (cached) {
+      const parsed = JSON.parse(cached);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        renderGlobalMessages(parsed);
+      }
+    }
+  } catch (e) {}
+
   if (globalFeed && !globalFeed.dataset.loaded) {
     globalFeed.innerHTML = loadingSpinner('Connecting to senior community chat...');
   }
+
+  // Listen to Admin Controls on /oneToOneChats/senior_chat_global/controls
+  const ctrlRef = ref(rtdb, 'oneToOneChats/senior_chat_global/controls');
+  state.globalChatControlsListener = ctrlRef;
+  onValue(ctrlRef, (snap) => {
+    state.globalChatControl = snap.val() || { isChatPaused: false, pauseReason: '', pinnedNotice: '' };
+    applyGlobalChatControlsUI();
+  }, (err) => console.warn("Global chat controls:", err.message));
+
   const gRef = ref(rtdb, 'oneToOneChats/senior_chat_global/messages');
   state.globalChatListener = gRef;
   onValue(gRef, (snap) => {
@@ -1666,10 +1684,11 @@ function startGlobalChatListener() {
     const msgs = [];
     if (data) Object.keys(data).forEach(k => msgs.push({ messageId: k, ...data[k] }));
     msgs.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+    try { localStorage.setItem('kcet_senior_global_chat_cache', JSON.stringify(msgs)); } catch (e) {}
     renderGlobalMessages(msgs);
   }, (err) => {
     console.warn("Global chat:", err.message);
-    if (globalFeed) {
+    if (globalFeed && !globalFeed.dataset.loaded) {
       globalFeed.innerHTML = `<div class="p-6 text-center text-xs text-rose-500 font-semibold">Unable to connect to Senior Global Chat: ${escapeHtml(err.message)}</div>`;
     }
   });
@@ -1686,17 +1705,27 @@ function renderGlobalMessages(messages) {
   const myUid = auth.currentUser?.uid;
   const myEmail = state.currentMentor?.email?.toLowerCase();
   container.innerHTML = messages.map(msg => {
-    const isMe = (myUid && msg.senderId === myUid) ||
+    const isAdminMsg = msg.isAdmin === true || msg.senderRole === 'ADMIN';
+    const isMe = !isAdminMsg && (
+      (myUid && msg.senderId === myUid) ||
       (myEmail && msg.senderEmail?.toLowerCase() === myEmail) ||
-      (myEmail && msg.senderId?.toLowerCase() === myEmail);
+      (myEmail && msg.senderId?.toLowerCase() === myEmail)
+    );
     const time = msg.timestamp ? formatTime(msg.timestamp) : '';
-    return `<div class="flex flex-col ${isMe ? 'items-end' : 'items-start'} animate-fade-in"><div class="flex items-center space-x-1.5 mb-1"><span class="text-[10px] font-bold ${isMe ? 'text-purple-600' : 'text-slate-700'}">${isMe ? 'You' : escapeHtml(msg.senderName || 'Mentor')}</span><span class="text-[10px] text-slate-400">${time}</span></div><div class="px-4 py-2.5 max-w-lg rounded-2xl text-sm ${isMe ? 'bg-purple-600 text-white rounded-br-none shadow-md' : 'bg-white border border-slate-200 text-slate-800 rounded-bl-none shadow-sm'}">${escapeHtml(msg.message || '')}</div></div>`;
+    const senderBadge = isAdminMsg
+      ? `<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[9px] font-black uppercase">ADMIN</span>`
+      : '';
+    return `<div class="flex flex-col ${isMe ? 'items-end' : 'items-start'} animate-fade-in"><div class="flex items-center space-x-1.5 mb-1">${senderBadge}<span class="text-[10px] font-bold ${isAdminMsg ? 'text-rose-700' : isMe ? 'text-purple-600' : 'text-slate-700'}">${isMe ? 'You' : escapeHtml(msg.senderName || 'Mentor')}</span><span class="text-[10px] text-slate-400">${time}</span></div><div class="px-4 py-2.5 max-w-lg rounded-2xl text-sm ${isMe ? 'bg-purple-600 text-white rounded-br-none shadow-md' : isAdminMsg ? 'bg-rose-50 border border-rose-200 text-slate-900 rounded-bl-none shadow-sm font-medium' : 'bg-white border border-slate-200 text-slate-800 rounded-bl-none shadow-sm'}">${escapeHtml(msg.message || '')}</div></div>`;
   }).join('');
   container.scrollTop = container.scrollHeight;
 }
 
 async function sendGlobalMessage(text) {
   if (!text?.trim()) return;
+  if (state.globalChatControl?.isChatPaused === true) {
+    showToast('Senior Global Chat is paused by Admin.', 'warning');
+    return;
+  }
   const m = state.currentMentor;
   if (!m) { showToast('Open your dashboard first.', 'warning'); return; }
   const uid = auth.currentUser?.uid || m.email || 'anon';
@@ -1708,6 +1737,7 @@ async function sendGlobalMessage(text) {
       senderId: uid,
       senderEmail: m.email || '',
       senderName: m.name || 'Senior Mentor',
+      senderRole: 'MENTOR',
       sentBySenior: true,
       message: text.trim(),
       timestamp: Date.now()
@@ -1894,11 +1924,6 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('raise-end-chat-btn')?.addEventListener('click', openEndChatModal);
   document.getElementById('cancel-end-chat-btn')?.addEventListener('click', closeEndChatModal);
   document.getElementById('confirm-end-chat-btn')?.addEventListener('click', confirmRaiseEndChat);
-
-  // Clear Chat modal
-  document.getElementById('clear-chat-btn')?.addEventListener('click', openClearChatModal);
-  document.getElementById('cancel-clear-chat-btn')?.addEventListener('click', closeClearChatModal);
-  document.getElementById('confirm-clear-chat-btn')?.addEventListener('click', confirmClearChat);
   document.getElementById('chat-messages-feed')?.addEventListener('click', (e) => {
     // Don't trigger delete if user is highlighting/selecting text to copy
     if (window.getSelection && window.getSelection().toString().trim().length > 0) return;
