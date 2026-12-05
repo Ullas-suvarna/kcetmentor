@@ -49,7 +49,16 @@ const state = {
   connectedListener: null,
   globalChatListener: null,
   globalChatControlsListener: null,
-  globalChatControl: { isChatPaused: false, pauseReason: '', pinnedNotice: '' },
+  globalChatBlocksListener: null,
+  globalChatTypingListener: null,
+  globalChatControl: { isChatPaused: false, pauseReason: '', pinnedNotice: '', slowModeSeconds: 0 },
+  globalMessages: [],
+  globalBlocks: {},
+  globalTopicFilter: 'All',
+  globalReplyTo: null,
+  globalLastSentAt: 0,
+  globalTypingTimer: null,
+  globalTypingActive: false,
   pendingRejectBookingId: null,
   pendingDeleteMessageId: null,
   pendingPinMentor: null,
@@ -552,6 +561,7 @@ function startGlobalPresence() {
         if (state.currentMentor) {
           renderChatStudentsList();
           updateChatOnlineBadge();
+          updateGlobalOnlineCount();
         }
       }, (err) => console.warn('Presence listener notice:', err.message));
     } catch (e) {}
@@ -1617,9 +1627,35 @@ async function confirmRaiseEndChat() {
 }
 
 // ==========================================
-// GLOBAL CHAT (RTDB: /oneToOneChats/senior_chat_global/messages + /controls)
-// Permanent history + localStorage cache + Admin Pause/Pin controls
+// GLOBAL CHAT (RTDB: /oneToOneChats/senior_chat_global/*)
+// Student-Connect style: Topic Chips, Reply, Pin, Sent/Delivered/Read Ticks,
+// Typing Indicator (2.5s timeout), Online Count, Slow Mode, & Admin Controls
 // ==========================================
+function updateGlobalOnlineCount() {
+  const el = document.getElementById('global-online-count');
+  if (!el) return;
+  const map = state.globalPresenceMap || {};
+  const count = Object.keys(map).filter(k => map[k]?.online === true).length;
+  el.textContent = `${Math.max(1, count)} online`;
+}
+
+function getActiveMentorBlock() {
+  const m = state.currentMentor;
+  if (!m) return null;
+  const uid = auth.currentUser?.uid || '';
+  const email = (m.email || '').trim().toLowerCase();
+  const now = Date.now();
+  const blocks = Object.values(state.globalBlocks || {});
+  return blocks.find(b => {
+    if (!b) return false;
+    const active = b.isPermanent === true || (b.blockedUntilMillis > 0 && now < b.blockedUntilMillis);
+    if (!active) return false;
+    const matchUid = uid && b.mentorUid && b.mentorUid === uid;
+    const matchEmail = email && b.mentorEmail && b.mentorEmail.trim().toLowerCase() === email;
+    return matchUid || matchEmail;
+  }) || null;
+}
+
 function applyGlobalChatControlsUI() {
   const ctrl = state.globalChatControl || {};
   const pinnedBanner = document.getElementById('global-pinned-notice');
@@ -1627,12 +1663,39 @@ function applyGlobalChatControlsUI() {
   const pausedBanner = document.getElementById('global-paused-banner');
   const pausedText = document.getElementById('global-paused-text');
   const inputBar = document.getElementById('global-chat-input-bar');
+  const statusPill = document.getElementById('global-status-pill');
+  const slowBadge = document.getElementById('global-slowmode-badge');
 
   if (ctrl.pinnedNotice && ctrl.pinnedNotice.trim()) {
     pinnedBanner?.classList.remove('hidden');
     if (pinnedText) pinnedText.textContent = ctrl.pinnedNotice.trim();
   } else {
     pinnedBanner?.classList.add('hidden');
+  }
+
+  const slowSec = Number(ctrl.slowModeSeconds) || 0;
+  if (slowBadge) {
+    if (slowSec > 0) {
+      slowBadge.textContent = `🐢 Slow Mode: ${slowSec}s`;
+      slowBadge.classList.remove('hidden');
+    } else {
+      slowBadge.classList.add('hidden');
+    }
+  }
+
+  const activeBlock = getActiveMentorBlock();
+  if (activeBlock) {
+    pausedBanner?.classList.remove('hidden');
+    if (pausedText) {
+      const until = activeBlock.isPermanent ? 'Permanently' : `until ${formatTime(activeBlock.blockedUntilMillis)}`;
+      pausedText.textContent = `You are restricted from posting (${until})${activeBlock.reason ? ': ' + activeBlock.reason : ''}`;
+    }
+    inputBar?.classList.add('hidden');
+    if (statusPill) {
+      statusPill.textContent = 'RESTRICTED';
+      statusPill.className = 'text-[11px] font-bold px-2.5 py-1 rounded-full bg-rose-100 text-rose-700';
+    }
+    return;
   }
 
   if (ctrl.isChatPaused === true) {
@@ -1643,23 +1706,90 @@ function applyGlobalChatControlsUI() {
         : 'Senior Global Chat is currently paused by Admin.';
     }
     inputBar?.classList.add('hidden');
+    if (statusPill) {
+      statusPill.textContent = 'PAUSED';
+      statusPill.className = 'text-[11px] font-bold px-2.5 py-1 rounded-full bg-rose-100 text-rose-700';
+    }
   } else {
     pausedBanner?.classList.add('hidden');
     inputBar?.classList.remove('hidden');
+    if (statusPill) {
+      statusPill.textContent = 'LIVE';
+      statusPill.className = 'text-[11px] font-bold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-700';
+    }
   }
+}
+
+function setGlobalReply(msgId, senderName, previewText) {
+  state.globalReplyTo = { messageId: msgId, senderName, preview: previewText };
+  const banner = document.getElementById('global-reply-banner');
+  const sEl = document.getElementById('global-reply-sender');
+  const pEl = document.getElementById('global-reply-preview');
+  if (sEl) sEl.textContent = senderName || 'Mentor';
+  if (pEl) pEl.textContent = previewText || '';
+  banner?.classList.remove('hidden');
+  document.getElementById('global-chat-input')?.focus();
+  try { if (window.lucide) lucide.createIcons(); } catch (e) {}
+}
+
+function clearGlobalReply() {
+  state.globalReplyTo = null;
+  document.getElementById('global-reply-banner')?.classList.add('hidden');
+}
+
+function updateGlobalTypingStatus(isTyping) {
+  const uid = auth.currentUser?.uid;
+  const m = state.currentMentor;
+  if (!uid || !m) return;
+  const typingRef = ref(rtdb, `oneToOneChats/senior_chat_global/typing/${uid}`);
+  if (isTyping) {
+    try {
+      onDisconnect(typingRef).remove().catch(() => {});
+      set(typingRef, {
+        uid,
+        name: m.name || 'Senior Mentor',
+        isTyping: true,
+        lastTypingAt: Date.now()
+      }).catch(() => {});
+    } catch (e) {}
+  } else {
+    try { remove(typingRef).catch(() => {}); } catch (e) {}
+  }
+}
+
+function handleGlobalTypingInput(val) {
+  if (!val || !val.trim()) {
+    if (state.globalTypingTimer) clearTimeout(state.globalTypingTimer);
+    if (state.globalTypingActive) {
+      state.globalTypingActive = false;
+      updateGlobalTypingStatus(false);
+    }
+    return;
+  }
+  if (!state.globalTypingActive) {
+    state.globalTypingActive = true;
+    updateGlobalTypingStatus(true);
+  }
+  if (state.globalTypingTimer) clearTimeout(state.globalTypingTimer);
+  state.globalTypingTimer = setTimeout(() => {
+    state.globalTypingActive = false;
+    updateGlobalTypingStatus(false);
+  }, 2500);
 }
 
 function startGlobalChatListener() {
   if (state.globalChatListener) { off(state.globalChatListener); state.globalChatListener = null; }
   if (state.globalChatControlsListener) { off(state.globalChatControlsListener); state.globalChatControlsListener = null; }
+  if (state.globalChatBlocksListener) { off(state.globalChatBlocksListener); state.globalChatBlocksListener = null; }
+  if (state.globalChatTypingListener) { off(state.globalChatTypingListener); state.globalChatTypingListener = null; }
 
   const globalFeed = document.getElementById('global-messages-feed');
-  // Instant render from permanent local cache while live RTDB syncs
   try {
     const cached = localStorage.getItem('kcet_senior_global_chat_cache');
     if (cached) {
       const parsed = JSON.parse(cached);
       if (Array.isArray(parsed) && parsed.length > 0) {
+        state.globalMessages = parsed;
         renderGlobalMessages(parsed);
       }
     }
@@ -1669,14 +1799,51 @@ function startGlobalChatListener() {
     globalFeed.innerHTML = loadingSpinner('Connecting to senior community chat...');
   }
 
-  // Listen to Admin Controls on /oneToOneChats/senior_chat_global/controls
+  updateGlobalOnlineCount();
+
+  // 1. Admin Controls
   const ctrlRef = ref(rtdb, 'oneToOneChats/senior_chat_global/controls');
   state.globalChatControlsListener = ctrlRef;
   onValue(ctrlRef, (snap) => {
-    state.globalChatControl = snap.val() || { isChatPaused: false, pauseReason: '', pinnedNotice: '' };
+    state.globalChatControl = snap.val() || { isChatPaused: false, pauseReason: '', pinnedNotice: '', slowModeSeconds: 0 };
     applyGlobalChatControlsUI();
   }, (err) => console.warn("Global chat controls:", err.message));
 
+  // 2. Blocks
+  const blocksRef = ref(rtdb, 'oneToOneChats/senior_chat_global/blocks');
+  state.globalChatBlocksListener = blocksRef;
+  onValue(blocksRef, (snap) => {
+    state.globalBlocks = snap.val() || {};
+    applyGlobalChatControlsUI();
+  }, (err) => console.warn("Global chat blocks:", err.message));
+
+  // 3. Typing Indicators
+  const typingRef = ref(rtdb, 'oneToOneChats/senior_chat_global/typing');
+  state.globalChatTypingListener = typingRef;
+  onValue(typingRef, (snap) => {
+    const data = snap.val() || {};
+    const myUid = auth.currentUser?.uid || '';
+    const now = Date.now();
+    const activeNames = Object.values(data)
+      .filter(t => t && t.isTyping === true && t.uid !== myUid && (now - (t.lastTypingAt || 0)) <= 15000)
+      .map(t => (t.name || 'Mentor').trim());
+    const box = document.getElementById('global-typing-indicator');
+    const txt = document.getElementById('global-typing-text');
+    if (box && txt) {
+      if (activeNames.length === 0) {
+        box.classList.add('hidden');
+      } else {
+        txt.textContent = activeNames.length === 1
+          ? `${activeNames[0]} is typing...`
+          : activeNames.length === 2
+          ? `${activeNames[0]} and ${activeNames[1]} are typing...`
+          : `${activeNames.length} mentors are typing...`;
+        box.classList.remove('hidden');
+      }
+    }
+  }, (err) => console.warn("Global typing notice:", err.message));
+
+  // 4. Messages + Delivered/Read Receipt updates
   const gRef = ref(rtdb, 'oneToOneChats/senior_chat_global/messages');
   state.globalChatListener = gRef;
   onValue(gRef, (snap) => {
@@ -1684,8 +1851,28 @@ function startGlobalChatListener() {
     const msgs = [];
     if (data) Object.keys(data).forEach(k => msgs.push({ messageId: k, ...data[k] }));
     msgs.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+    state.globalMessages = msgs;
     try { localStorage.setItem('kcet_senior_global_chat_cache', JSON.stringify(msgs)); } catch (e) {}
     renderGlobalMessages(msgs);
+
+    // Mark others' messages as delivered & read by current mentor
+    const myUid = auth.currentUser?.uid;
+    if (myUid) {
+      const receiptUpdates = {};
+      msgs.forEach(m => {
+        if (m.messageId && m.senderId && m.senderId !== myUid) {
+          if (!m.deliveredTo || m.deliveredTo[myUid] !== true) {
+            receiptUpdates[`${m.messageId}/deliveredTo/${myUid}`] = true;
+          }
+          if (state.activeNav === 'global-chat' && (!m.readBy || m.readBy[myUid] !== true)) {
+            receiptUpdates[`${m.messageId}/readBy/${myUid}`] = true;
+          }
+        }
+      });
+      if (Object.keys(receiptUpdates).length > 0) {
+        try { update(gRef, receiptUpdates); } catch (e) {}
+      }
+    }
   }, (err) => {
     console.warn("Global chat:", err.message);
     if (globalFeed && !globalFeed.dataset.loaded) {
@@ -1694,17 +1881,51 @@ function startGlobalChatListener() {
   });
 }
 
+function getGlobalMessageTickHtml(msg) {
+  const senderId = msg.senderId || '';
+  const deliveredKeys = Object.keys(msg.deliveredTo || {}).filter(k => k !== senderId && msg.deliveredTo[k] === true);
+  const readKeys = Object.keys(msg.readBy || {}).filter(k => k !== senderId && msg.readBy[k] === true);
+  if (readKeys.length > 0) {
+    return `<span class="text-[11px] font-bold text-sky-300 ml-1.5" title="Seen (${readKeys.length})">✓✓</span>`;
+  }
+  if (deliveredKeys.length > 0) {
+    return `<span class="text-[11px] font-bold text-purple-200/80 ml-1.5" title="Delivered">✓✓</span>`;
+  }
+  return `<span class="text-[11px] font-bold text-purple-200/60 ml-1.5" title="Sent">✓</span>`;
+}
+
 function renderGlobalMessages(messages) {
   const container = document.getElementById('global-messages-feed');
   if (!container) return;
   container.dataset.loaded = 'true';
-  if (messages.length === 0) {
-    container.innerHTML = `<div class="text-center py-12 text-slate-400"><i data-lucide="globe" class="w-8 h-8 mx-auto mb-2 text-purple-300"></i><p class="text-xs font-semibold text-slate-600">No community messages yet.</p></div>`;
+
+  // Update Pinned Message Strip
+  const pinnedMsgs = messages.filter(m => m.isPinned === true);
+  const pinnedStrip = document.getElementById('global-pinned-msg-strip');
+  const pinnedMsgText = document.getElementById('global-pinned-msg-text');
+  if (pinnedStrip && pinnedMsgText) {
+    if (pinnedMsgs.length > 0) {
+      const latestPin = pinnedMsgs[pinnedMsgs.length - 1];
+      pinnedMsgText.textContent = `${latestPin.senderName || 'Mentor'}: ${latestPin.message || ''}`;
+      pinnedStrip.classList.remove('hidden');
+    } else {
+      pinnedStrip.classList.add('hidden');
+    }
+  }
+
+  const topic = state.globalTopicFilter || 'All';
+  const filtered = topic === 'All'
+    ? messages
+    : messages.filter(m => (m.topicTag || 'General').toLowerCase() === topic.toLowerCase());
+
+  if (filtered.length === 0) {
+    container.innerHTML = `<div class="text-center py-12 text-slate-400"><i data-lucide="globe" class="w-8 h-8 mx-auto mb-2 text-purple-300"></i><p class="text-xs font-semibold text-slate-600">No messages in ${escapeHtml(topic)} yet.</p></div>`;
     lucide.createIcons(); return;
   }
+
   const myUid = auth.currentUser?.uid;
   const myEmail = state.currentMentor?.email?.toLowerCase();
-  container.innerHTML = messages.map(msg => {
+  container.innerHTML = filtered.map(msg => {
     const isAdminMsg = msg.isAdmin === true || msg.senderRole === 'ADMIN';
     const isMe = !isAdminMsg && (
       (myUid && msg.senderId === myUid) ||
@@ -1712,23 +1933,64 @@ function renderGlobalMessages(messages) {
       (myEmail && msg.senderId?.toLowerCase() === myEmail)
     );
     const time = msg.timestamp ? formatTime(msg.timestamp) : '';
-    const senderBadge = isAdminMsg
+    const topicBadge = msg.topicTag && msg.topicTag !== 'General'
+      ? `<span class="px-1.5 py-0.5 rounded bg-purple-100 text-purple-700 text-[9px] font-bold">${escapeHtml(msg.topicTag)}</span>`
+      : '';
+    const adminBadge = isAdminMsg
       ? `<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[9px] font-black uppercase">ADMIN</span>`
       : '';
-    return `<div class="flex flex-col ${isMe ? 'items-end' : 'items-start'} animate-fade-in"><div class="flex items-center space-x-1.5 mb-1">${senderBadge}<span class="text-[10px] font-bold ${isAdminMsg ? 'text-rose-700' : isMe ? 'text-purple-600' : 'text-slate-700'}">${isMe ? 'You' : escapeHtml(msg.senderName || 'Mentor')}</span><span class="text-[10px] text-slate-400">${time}</span></div><div class="px-4 py-2.5 max-w-lg rounded-2xl text-sm ${isMe ? 'bg-purple-600 text-white rounded-br-none shadow-md' : isAdminMsg ? 'bg-rose-50 border border-rose-200 text-slate-900 rounded-bl-none shadow-sm font-medium' : 'bg-white border border-slate-200 text-slate-800 rounded-bl-none shadow-sm'}">${escapeHtml(msg.message || '')}</div></div>`;
+    const pinBadge = msg.isPinned ? `<span class="text-[10px]" title="Pinned">📌</span>` : '';
+    const replyBlock = msg.replyToMessageId
+      ? `<div class="mb-1.5 px-2.5 py-1.5 rounded-xl text-[11px] border-l-2 ${isMe ? 'bg-purple-700/50 border-purple-200 text-purple-100' : 'bg-slate-100 border-purple-500 text-slate-600'}"><span class="font-bold block text-[10px]">${escapeHtml(msg.replyToSenderName || 'Mentor')}</span><span class="line-clamp-1">${escapeHtml(msg.replyToPreview || '')}</span></div>`
+      : '';
+    const tickHtml = isMe ? getGlobalMessageTickHtml(msg) : '';
+
+    return `
+      <div class="flex flex-col ${isMe ? 'items-end' : 'items-start'} animate-fade-in group">
+        <div class="flex items-center space-x-1.5 mb-1">
+          ${pinBadge}${adminBadge}${topicBadge}
+          <span class="text-[10px] font-bold ${isAdminMsg ? 'text-rose-700' : isMe ? 'text-purple-600' : 'text-slate-700'}">${isMe ? 'You' : escapeHtml(msg.senderName || 'Mentor')}</span>
+          <span class="text-[10px] text-slate-400">${time}</span>
+        </div>
+        <div class="flex items-center space-x-1.5 max-w-full ${isMe ? 'flex-row-reverse space-x-reverse' : ''}">
+          <div class="px-4 py-2.5 max-w-lg rounded-2xl text-sm ${isMe ? 'bg-purple-600 text-white rounded-br-none shadow-md' : isAdminMsg ? 'bg-rose-50 border border-rose-200 text-slate-900 rounded-bl-none shadow-sm font-medium' : 'bg-white border border-slate-200 text-slate-800 rounded-bl-none shadow-sm'}">
+            ${replyBlock}
+            <span>${escapeHtml(msg.message || '')}</span>${tickHtml}
+          </div>
+          <button type="button" data-global-reply-id="${escapeHtml(msg.messageId || '')}" title="Reply"
+            class="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 rounded-full text-slate-400 hover:text-purple-600 hover:bg-purple-50 transition flex-shrink-0">
+            <i data-lucide="reply" class="w-3.5 h-3.5 pointer-events-none"></i>
+          </button>
+        </div>
+      </div>`;
   }).join('');
+  try { if (window.lucide) lucide.createIcons(); } catch (e) {}
   container.scrollTop = container.scrollHeight;
 }
 
 async function sendGlobalMessage(text) {
   if (!text?.trim()) return;
+  if (getActiveMentorBlock()) {
+    showToast('You are currently restricted from posting.', 'error');
+    return;
+  }
   if (state.globalChatControl?.isChatPaused === true) {
     showToast('Senior Global Chat is paused by Admin.', 'warning');
     return;
   }
+  const slowSec = Number(state.globalChatControl?.slowModeSeconds) || 0;
+  if (slowSec > 0 && state.globalLastSentAt > 0) {
+    const elapsedSec = (Date.now() - state.globalLastSentAt) / 1000;
+    if (elapsedSec < slowSec) {
+      showToast(`Slow mode active: wait ${Math.ceil(slowSec - elapsedSec)}s before sending.`, 'warning');
+      return;
+    }
+  }
   const m = state.currentMentor;
   if (!m) { showToast('Open your dashboard first.', 'warning'); return; }
   const uid = auth.currentUser?.uid || m.email || 'anon';
+  const topicTag = document.getElementById('global-topic-select')?.value || 'General';
+  const reply = state.globalReplyTo;
   const gRef = ref(rtdb, 'oneToOneChats/senior_chat_global/messages');
   const newRef = push(gRef);
   try {
@@ -1739,9 +2001,21 @@ async function sendGlobalMessage(text) {
       senderName: m.name || 'Senior Mentor',
       senderRole: 'MENTOR',
       sentBySenior: true,
+      topicTag,
+      replyToMessageId: reply?.messageId || '',
+      replyToSenderName: reply?.senderName || '',
+      replyToPreview: reply?.preview || '',
+      isPinned: false,
+      deliveredTo: {},
+      readBy: {},
       message: text.trim(),
       timestamp: Date.now()
     });
+    state.globalLastSentAt = Date.now();
+    clearGlobalReply();
+    if (state.globalTypingTimer) clearTimeout(state.globalTypingTimer);
+    state.globalTypingActive = false;
+    updateGlobalTypingStatus(false);
   } catch (err) { showToast('Failed: ' + err.message, 'error'); }
 }
 
@@ -1970,6 +2244,28 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('global-chat-form')?.addEventListener('submit', (e) => {
     e.preventDefault(); const inp = document.getElementById('global-chat-input');
     const text = inp?.value; if (inp) inp.value = ''; sendGlobalMessage(text);
+  });
+  document.getElementById('global-chat-input')?.addEventListener('input', (e) => {
+    handleGlobalTypingInput(e.target.value);
+  });
+  document.getElementById('global-cancel-reply-btn')?.addEventListener('click', clearGlobalReply);
+  document.querySelectorAll('.global-topic-chip').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.globalTopicFilter = btn.getAttribute('data-topic') || 'All';
+      document.querySelectorAll('.global-topic-chip').forEach(b => {
+        b.className = b === btn
+          ? 'global-topic-chip px-3 py-1 rounded-full text-xs font-bold bg-purple-600 text-white transition flex-shrink-0'
+          : 'global-topic-chip px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-600 hover:bg-slate-200 transition flex-shrink-0';
+      });
+      renderGlobalMessages(state.globalMessages);
+    });
+  });
+  document.getElementById('global-messages-feed')?.addEventListener('click', (e) => {
+    const replyBtn = e.target.closest('[data-global-reply-id]');
+    if (!replyBtn) return;
+    const msgId = replyBtn.getAttribute('data-global-reply-id');
+    const found = state.globalMessages.find(m => m.messageId === msgId);
+    if (found) setGlobalReply(found.messageId, found.senderName || 'Mentor', found.message || '');
   });
 
   // Profile

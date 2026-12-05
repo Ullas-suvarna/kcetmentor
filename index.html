@@ -579,29 +579,96 @@
       <!-- TAB: SENIOR GLOBAL CHAT -->
       <section id="panel-tab-global-chat" class="panel-tab-content hidden h-full max-w-5xl mx-auto">
         <div class="bg-white rounded-3xl border border-slate-200 shadow-sm flex flex-col h-[calc(100vh-160px)] overflow-hidden">
-          <div class="px-6 py-4 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
+          <!-- Header -->
+          <div class="px-6 py-3.5 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 flex-shrink-0">
             <div class="flex items-center space-x-3">
-              <div class="w-10 h-10 rounded-2xl bg-purple-600 text-white flex items-center justify-center font-bold">
+              <div class="w-10 h-10 rounded-2xl bg-purple-600 text-white flex items-center justify-center font-bold shadow-sm">
                 <i data-lucide="globe" class="w-5 h-5"></i>
               </div>
               <div>
-                <h3 class="font-bold text-slate-900 text-base">Senior Mentors Community Chat</h3>
-                <p class="text-xs text-slate-500">Real-time open chat for all verified senior mentors (RTDB)</p>
+                <h3 class="font-bold text-slate-900 text-base">Senior Mentors Connect</h3>
+                <p class="text-xs text-slate-500 flex items-center space-x-2">
+                  <span class="inline-flex items-center space-x-1 text-emerald-600 font-bold">
+                    <span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+                    <span id="global-online-count">1 online</span>
+                  </span>
+                  <span>•</span>
+                  <span>Real-time Mentor Community (RTDB)</span>
+                </p>
               </div>
             </div>
-            <span class="text-xs font-semibold px-2.5 py-1 rounded-full bg-purple-100 text-purple-700">senior_chat_global</span>
+            <div class="flex items-center space-x-2">
+              <span id="global-slowmode-badge" class="hidden text-[10px] font-bold px-2.5 py-1 rounded-full bg-amber-100 text-amber-800"></span>
+              <span id="global-status-pill" class="text-[11px] font-bold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-700">LIVE</span>
+            </div>
           </div>
-          <div id="global-pinned-notice" class="hidden px-6 py-2.5 bg-purple-50 border-b border-purple-200 text-xs font-semibold text-purple-900 flex items-center space-x-2">
+
+          <!-- Topic Filter Chips -->
+          <div id="global-topic-chips" class="px-6 py-2.5 bg-white border-b border-slate-100 flex items-center space-x-2 overflow-x-auto flex-shrink-0">
+            <button type="button" data-topic="All" class="global-topic-chip px-3 py-1 rounded-full text-xs font-bold bg-purple-600 text-white transition flex-shrink-0">All</button>
+            <button type="button" data-topic="General" class="global-topic-chip px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-600 hover:bg-slate-200 transition flex-shrink-0">General</button>
+            <button type="button" data-topic="Doubts" class="global-topic-chip px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-600 hover:bg-slate-200 transition flex-shrink-0">Doubts</button>
+            <button type="button" data-topic="Physics" class="global-topic-chip px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-600 hover:bg-slate-200 transition flex-shrink-0">Physics</button>
+            <button type="button" data-topic="Chemistry" class="global-topic-chip px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-600 hover:bg-slate-200 transition flex-shrink-0">Chemistry</button>
+            <button type="button" data-topic="Maths" class="global-topic-chip px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-600 hover:bg-slate-200 transition flex-shrink-0">Maths</button>
+            <button type="button" data-topic="Counselling" class="global-topic-chip px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-600 hover:bg-slate-200 transition flex-shrink-0">Counselling</button>
+          </div>
+
+          <!-- Pinned Notice Banner -->
+          <div id="global-pinned-notice" class="hidden px-6 py-2 bg-purple-50 border-b border-purple-200 text-xs font-semibold text-purple-900 flex items-center space-x-2 flex-shrink-0">
             <span>📌</span><span id="global-pinned-text"></span>
           </div>
+
+          <!-- Pinned Message Strip -->
+          <div id="global-pinned-msg-strip" class="hidden px-6 py-2 bg-amber-50/90 border-b border-amber-200 text-xs text-amber-900 flex items-center justify-between gap-2 flex-shrink-0">
+            <div class="flex items-center space-x-2 truncate">
+              <span class="font-black text-[10px] uppercase bg-amber-200 text-amber-900 px-1.5 py-0.5 rounded">PINNED</span>
+              <span id="global-pinned-msg-text" class="font-medium truncate"></span>
+            </div>
+          </div>
+
+          <!-- Messages Feed -->
           <div id="global-messages-feed" class="flex-1 overflow-y-auto p-6 space-y-4 bg-slate-50/40"></div>
-          <div id="global-paused-banner" class="hidden px-6 py-3.5 bg-rose-50 border-t border-rose-200 flex items-center justify-center space-x-2 text-xs font-bold text-rose-700">
+
+          <!-- Live Typing Indicator -->
+          <div id="global-typing-indicator" class="hidden px-6 py-1.5 bg-slate-50 border-t border-slate-100 flex items-center space-x-2 text-xs text-purple-700 font-semibold flex-shrink-0">
+            <span class="flex space-x-1">
+              <span class="w-1.5 h-1.5 bg-purple-500 rounded-full animate-bounce"></span>
+              <span class="w-1.5 h-1.5 bg-purple-500 rounded-full animate-bounce" style="animation-delay: 0.15s"></span>
+              <span class="w-1.5 h-1.5 bg-purple-500 rounded-full animate-bounce" style="animation-delay: 0.3s"></span>
+            </span>
+            <span id="global-typing-text">Someone is typing...</span>
+          </div>
+
+          <!-- Paused / Blocked Banner -->
+          <div id="global-paused-banner" class="hidden px-6 py-3.5 bg-rose-50 border-t border-rose-200 flex items-center justify-center space-x-2 text-xs font-bold text-rose-700 flex-shrink-0">
             <i data-lucide="lock" class="w-4 h-4"></i>
             <span id="global-paused-text">Senior Global Chat is currently paused by Admin.</span>
           </div>
-          <div id="global-chat-input-bar" class="p-4 bg-white border-t border-slate-200">
-            <form id="global-chat-form" class="flex items-center space-x-3">
-              <input type="text" id="global-chat-input" placeholder="Post a note to fellow senior mentors..."
+
+          <!-- Composer -->
+          <div id="global-chat-input-bar" class="p-4 bg-white border-t border-slate-200 flex-shrink-0 space-y-2">
+            <!-- Reply Preview Banner -->
+            <div id="global-reply-banner" class="hidden px-3.5 py-2 bg-purple-50 border-l-4 border-purple-600 rounded-xl flex items-center justify-between gap-2">
+              <div class="min-w-0">
+                <p class="text-[10px] font-bold text-purple-700 uppercase">Replying to <span id="global-reply-sender"></span></p>
+                <p id="global-reply-preview" class="text-xs text-slate-600 truncate"></p>
+              </div>
+              <button type="button" id="global-cancel-reply-btn" class="p-1 text-slate-400 hover:text-slate-700 rounded-lg">
+                <i data-lucide="x" class="w-4 h-4"></i>
+              </button>
+            </div>
+
+            <form id="global-chat-form" class="flex items-center space-x-2">
+              <select id="global-topic-select" class="px-3 py-3 bg-slate-50 border border-slate-200 rounded-2xl text-xs font-bold text-slate-700 focus:outline-none focus:ring-2 focus:ring-purple-600">
+                <option value="General">General</option>
+                <option value="Doubts">Doubts</option>
+                <option value="Physics">Physics</option>
+                <option value="Chemistry">Chemistry</option>
+                <option value="Maths">Maths</option>
+                <option value="Counselling">Counselling</option>
+              </select>
+              <input type="text" id="global-chat-input" autocomplete="off" placeholder="Type a message to Senior Mentors..."
                 class="flex-1 px-4 py-3 bg-slate-50 border border-slate-200 rounded-2xl text-sm focus:outline-none focus:bg-white focus:ring-2 focus:ring-purple-600 transition" />
               <button type="submit" class="px-5 py-3 bg-purple-600 hover:bg-purple-700 text-white font-bold rounded-2xl shadow-md transition flex items-center space-x-2">
                 <span>Post</span><i data-lucide="send" class="w-4 h-4"></i>
