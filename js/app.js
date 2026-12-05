@@ -51,6 +51,9 @@ const state = {
   globalChatControlsListener: null,
   globalChatBlocksListener: null,
   globalChatTypingListener: null,
+  activeMentorsListener: null,
+  myMentorPresenceRef: null,
+  activeMentorsMap: {},
   globalChatControl: { isChatPaused: false, pauseReason: '', pinnedNotice: '', slowModeSeconds: 0 },
   globalMessages: [],
   globalBlocks: {},
@@ -507,9 +510,43 @@ function cleanupChatPresence() {
   state.activeRoomUsers = {};
 }
 
+function cleanupMentorDashboardPresence() {
+  if (state.myMentorPresenceRef) {
+    try { remove(state.myMentorPresenceRef); } catch (e) {}
+    state.myMentorPresenceRef = null;
+  }
+  if (state.activeMentorsListener) {
+    try { off(state.activeMentorsListener); } catch (e) {}
+    state.activeMentorsListener = null;
+  }
+  state.activeMentorsMap = {};
+}
+
+function registerMentorDashboardPresence() {
+  const m = state.currentMentor;
+  if (!m) return;
+  const mentorId = m.mentorId || sanitizeMentorId(m.name || m.email || 'mentor');
+  const myRef = ref(rtdb, `oneToOneChats/senior_chat_global/activeMentors/${mentorId}`);
+  if (state.myMentorPresenceRef && state.myMentorPresenceRef.toString() !== myRef.toString()) {
+    try { remove(state.myMentorPresenceRef); } catch (e) {}
+  }
+  state.myMentorPresenceRef = myRef;
+  try {
+    onDisconnect(myRef).remove().catch(() => {});
+    set(myRef, {
+      mentorId,
+      name: m.name || 'Senior Mentor',
+      email: (m.email || '').toLowerCase(),
+      online: true,
+      lastSeen: serverTimestamp()
+    }).catch(() => {});
+  } catch (e) {}
+}
+
 function handleSignOut() {
   closeSignOutModal();
   cleanupChatPresence();
+  cleanupMentorDashboardPresence();
   if (state.globalPresenceListener) { try { off(state.globalPresenceListener); } catch (e) {} state.globalPresenceListener = null; }
   if (state.connectedListener) { try { off(state.connectedListener); } catch (e) {} state.connectedListener = null; }
   const uid = auth.currentUser?.uid;
@@ -541,6 +578,7 @@ function handleSignOut() {
 // Back to Portal from Dashboard (keep main login, just clear mentor session)
 function backToPortal() {
   cleanupChatPresence();
+  cleanupMentorDashboardPresence();
   if (state.activeChatListener) { off(state.activeChatListener); state.activeChatListener = null; }
   if (state.globalChatListener) { off(state.globalChatListener); state.globalChatListener = null; }
   state.currentMentor = null;
@@ -598,6 +636,7 @@ function startGlobalPresence() {
 
 window.addEventListener('beforeunload', () => {
   cleanupChatPresence();
+  cleanupMentorDashboardPresence();
 });
 
 // ==========================================
@@ -608,6 +647,7 @@ function enterDashboard() {
   updateDashHeader();
   populateProfileForm();
   startGlobalPresence();
+  registerMentorDashboardPresence();
 
   // Show loading spinners in panels until Firebase data arrives
   if (state.bookings.length === 0) {
@@ -1634,9 +1674,9 @@ async function confirmRaiseEndChat() {
 function updateGlobalOnlineCount() {
   const el = document.getElementById('global-online-count');
   if (!el) return;
-  const map = state.globalPresenceMap || {};
+  const map = state.activeMentorsMap || {};
   const count = Object.keys(map).filter(k => map[k]?.online === true).length;
-  el.textContent = `${Math.max(1, count)} online`;
+  el.textContent = count === 1 ? '1 mentor online' : `${count} mentors online`;
 }
 
 function getActiveMentorBlock() {
@@ -1800,6 +1840,17 @@ function startGlobalChatListener() {
   }
 
   updateGlobalOnlineCount();
+
+  // 0. Live Active Mentors (ONLY mentors who unlocked & opened their dashboard)
+  if (state.activeMentorsListener) {
+    try { off(state.activeMentorsListener); } catch (e) {}
+  }
+  const activeMentorsRef = ref(rtdb, 'oneToOneChats/senior_chat_global/activeMentors');
+  state.activeMentorsListener = activeMentorsRef;
+  onValue(activeMentorsRef, (snap) => {
+    state.activeMentorsMap = snap.val() || {};
+    updateGlobalOnlineCount();
+  }, (err) => console.warn("Active mentors listener:", err.message));
 
   // 1. Admin Controls
   const ctrlRef = ref(rtdb, 'oneToOneChats/senior_chat_global/controls');
