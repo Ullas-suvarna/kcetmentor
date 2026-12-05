@@ -1433,6 +1433,9 @@ function renderChatMessages(messages) {
     const isMentor = msg.sentBySenior === true || (myUid && msg.senderId === myUid) || (myEmail && msg.senderId?.toLowerCase() === myEmail);
     const time = msg.timestamp ? formatTime(msg.timestamp) : '';
     if (isMentor) {
+      const readTick = msg.isRead === true
+        ? `<span class="text-[11px] font-bold text-sky-300 ml-1.5" title="Read">✓✓</span>`
+        : `<span class="text-[11px] font-bold text-blue-200/75 ml-1.5" title="Sent">✓</span>`;
       return `
         <div class="flex flex-col items-end animate-fade-in group">
           <div class="flex items-center space-x-1.5 mb-1">
@@ -1445,7 +1448,9 @@ function renderChatMessages(messages) {
               <i data-lucide="trash-2" class="w-3.5 h-3.5 pointer-events-none"></i>
             </button>
             <div data-delete-msg-id="${escapeHtml(msg.messageId || '')}" title="Click to delete message"
-              class="chat-bubble-mentor px-4 py-2.5 max-w-lg text-sm font-normal break-words leading-relaxed cursor-pointer hover:brightness-95 transition">${escapeHtml(msg.message || '')}</div>
+              class="chat-bubble-mentor px-4 py-2.5 max-w-lg text-sm font-normal break-words leading-relaxed cursor-pointer hover:brightness-95 transition">
+              <span>${escapeHtml(msg.message || '')}</span>${readTick}
+            </div>
           </div>
         </div>`;
     } else {
@@ -1522,6 +1527,41 @@ async function sendChatMessage(text) {
     });
     playChime();
   } catch (err) { showToast('Failed: ' + err.message, 'error'); }
+}
+
+function openClearChatModal() {
+  if (!state.activeChatBooking) return;
+  document.getElementById('clear-chat-modal')?.classList.remove('hidden');
+  try { if (window.lucide) lucide.createIcons(); } catch (e) {}
+}
+
+function closeClearChatModal() {
+  document.getElementById('clear-chat-modal')?.classList.add('hidden');
+}
+
+async function confirmClearChat() {
+  const booking = state.activeChatBooking;
+  if (!booking) return;
+  const btn = document.getElementById('confirm-clear-chat-btn');
+  const origHtml = btn ? btn.innerHTML : 'Clear Chat';
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = `<span class="spinner-sm inline-block w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin mr-1"></span><span>Clearing...</span>`;
+  }
+  try {
+    const chatRoomId = booking.bookingId.trim() || booking.bookingId;
+    await remove(ref(rtdb, `oneToOneChats/${chatRoomId}/messages`));
+    showToast('Chat messages cleared.', 'info');
+    closeClearChatModal();
+  } catch (err) {
+    showToast('Failed to clear chat: ' + err.message, 'error');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = origHtml;
+      try { if (window.lucide) lucide.createIcons(); } catch (e) {}
+    }
+  }
 }
 
 function openEndChatModal() {
@@ -1835,6 +1875,11 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('raise-end-chat-btn')?.addEventListener('click', openEndChatModal);
   document.getElementById('cancel-end-chat-btn')?.addEventListener('click', closeEndChatModal);
   document.getElementById('confirm-end-chat-btn')?.addEventListener('click', confirmRaiseEndChat);
+
+  // Clear Chat modal
+  document.getElementById('clear-chat-btn')?.addEventListener('click', openClearChatModal);
+  document.getElementById('cancel-clear-chat-btn')?.addEventListener('click', closeClearChatModal);
+  document.getElementById('confirm-clear-chat-btn')?.addEventListener('click', confirmClearChat);
   document.getElementById('chat-messages-feed')?.addEventListener('click', (e) => {
     // Don't trigger delete if user is highlighting/selecting text to copy
     if (window.getSelection && window.getSelection().toString().trim().length > 0) return;
